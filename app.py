@@ -2338,7 +2338,7 @@ def os_page():
     html += "<button class='btn' " + ("disabled" if not items else "") + ">Adicionar O.S.</button></form>"
     base_qs = f"ano={ano}&arquivadas={1 if arquivadas else 0}"
     if sem_vinculo:
-        html += f"<div style='margin:15px 0;display:flex;gap:10px;flex-wrap:wrap;'><a class='btn' href='/os?ano={ano}&arquivadas={1 if arquivadas else 0}'>Ver O.S. vinculadas ao PAINT {ano}</a><a class='btn' href='/os/import?ano={ano}'>Importar</a><a class='btn' href='/os?ano={ano}&arquivadas={1 if arquivadas else 0}&sem_vinculo=1'>Atualizar pendentes</a></div>"
+        html += f"<div style='margin:15px 0;display:flex;gap:10px;flex-wrap:wrap;'><a class='btn' href='/os?ano={ano}&arquivadas={1 if arquivadas else 0}'>Ver O.S. vinculadas ao PAINT {ano}</a><a class='btn' href='/os/import?ano={ano}'>Importar</a></div>"
     else:
         html += f"<div style='margin:15px 0;display:flex;gap:10px;flex-wrap:wrap;'><a class='btn' href='/os?ano={ano}&arquivadas={1 if arquivadas else 0}&sem_vinculo=1'>Ver O.S. sem vínculo no PAINT {ano}</a><a class='btn' href='/os/import?ano={ano}'>Importar</a></div>"
     html += f"<div style='margin:0 0 15px 0;'><a class='btn' href='/os?ano={ano}&arquivadas={0 if arquivadas else 1}{'&sem_vinculo=1' if sem_vinculo else ''}'>{'Ver O.S. não arquivadas' if arquivadas else 'Ver O.S. arquivadas'}</a></div>"

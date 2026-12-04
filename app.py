@@ -1,4 +1,4 @@
-# app.py - Sistema completo de registro de horas (Flask + SQLite)
+# app.py - Sistema completo de registro de horas (Flask + PostgreSQL)
 # Salve este arquivo como app.py e rode:
 # python -m venv venv
 # source venv/bin/activate  (ou venv\Scripts\activate no Windows)
@@ -10,6 +10,7 @@ import io
 import csv
 import json
 from datetime import date
+from zoneinfo import ZoneInfo
 import os
 import psycopg2
 import psycopg2.extras
@@ -39,11 +40,100 @@ def parse_data_excel(valor):
             return None
 
 
-def data_padrao_2026():
-    hoje = date.today()
-    if hoje.year == 2026:
-        return hoje.isoformat()
-    return "2026-01-01"
+def data_hora_local():
+    """Data/hora oficial do sistema no fuso de Uberlândia/São Paulo."""
+    return datetime.now(ZoneInfo("America/Sao_Paulo"))
+
+
+def ano_atual():
+    """Exercício corrente; a virada anual ocorre automaticamente."""
+    return data_hora_local().year
+
+
+def data_atual_iso():
+    return data_hora_local().date().isoformat()
+
+
+def obter_vinculo_os_paint(cur, os_id, ano=None):
+    ano = int(ano or ano_atual())
+    cur.execute("""
+        SELECT op.id AS os_paint_id,
+               op.os_id,
+               op.ano,
+               op.projeto_paint_id,
+               p.item_paint,
+               p.hh_atual
+        FROM os_paint op
+        JOIN projeto_paint p ON p.id = op.projeto_paint_id
+        WHERE op.os_id = %s AND op.ano = %s
+    """, (os_id, ano))
+    return cur.fetchone()
+
+
+def obter_vinculo_por_codigo(cur, codigo, ano=None):
+    ano = int(ano or ano_atual())
+    cur.execute("""
+        SELECT op.id AS os_paint_id,
+               op.os_id,
+               op.ano,
+               op.projeto_paint_id,
+               p.item_paint,
+               p.hh_atual,
+               o.arquivada
+        FROM os o
+        JOIN os_paint op ON op.os_id = o.id AND op.ano = %s
+        JOIN projeto_paint p ON p.id = op.projeto_paint_id
+        WHERE o.codigo = %s
+    """, (ano, codigo))
+    return cur.fetchone()
+
+
+def salvar_vinculo_os_paint(cur, os_id, projeto_paint_id, ano=None):
+    """Garante um único item PAINT por O.S. em cada exercício.
+
+    Se já existem horas vinculadas à associação daquele exercício, a troca é
+    bloqueada. A virada do ano cria uma nova associação, sem mexer nas antigas.
+    """
+    ano = int(ano or ano_atual())
+    cur.execute("SELECT ano FROM projeto_paint WHERE id=%s", (projeto_paint_id,))
+    projeto = cur.fetchone()
+    if not projeto or int(projeto["ano"]) != ano:
+        raise ValueError(f"O item selecionado não pertence ao PAINT {ano}.")
+
+    cur.execute("""
+        SELECT id, projeto_paint_id
+        FROM os_paint
+        WHERE os_id = %s AND ano = %s
+        FOR UPDATE
+    """, (os_id, ano))
+    atual = cur.fetchone()
+
+    if atual:
+        if int(atual["projeto_paint_id"]) == int(projeto_paint_id):
+            return atual["id"]
+
+        cur.execute("SELECT COUNT(*) AS qtd FROM horas WHERE os_paint_id = %s", (atual["id"],))
+        qtd_horas = cur.fetchone()["qtd"] or 0
+        if qtd_horas:
+            raise ValueError(
+                f"Esta O.S. já possui {qtd_horas} lançamento(s) de horas em {ano}. "
+                "A troca do item PAINT foi bloqueada para preservar o histórico."
+            )
+
+        cur.execute("""
+            UPDATE os_paint
+            SET projeto_paint_id = %s
+            WHERE id = %s
+            RETURNING id
+        """, (projeto_paint_id, atual["id"]))
+        return cur.fetchone()["id"]
+
+    cur.execute("""
+        INSERT INTO os_paint (os_id, ano, projeto_paint_id)
+        VALUES (%s, %s, %s)
+        RETURNING id
+    """, (os_id, ano, projeto_paint_id))
+    return cur.fetchone()["id"]
 
 from datetime import datetime, date
 
@@ -186,21 +276,24 @@ def init_db():
     cur.execute("""
     CREATE TABLE IF NOT EXISTS projeto_paint (
         id SERIAL PRIMARY KEY,
+        ano INTEGER NOT NULL DEFAULT (EXTRACT(YEAR FROM CURRENT_DATE)::INTEGER),
         classificacao TEXT,
-        item_paint TEXT UNIQUE,
+        item_paint TEXT NOT NULL,
         tipo_atividade TEXT,
         objeto TEXT,
         objetivo_geral TEXT,
         dt_ini DATE,
         dt_fim DATE,
-        hh_atual INTEGER DEFAULT 0
+        hh_atual INTEGER DEFAULT 0,
+        obs TEXT,
+        CONSTRAINT uq_projeto_paint_ano_item UNIQUE (ano, item_paint)
     );
     """)
 
         # OS
     cur.execute('''
 CREATE TABLE IF NOT EXISTS os (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id SERIAL PRIMARY KEY,
     codigo TEXT UNIQUE,
     item_paint TEXT,
     resumo TEXT,
@@ -214,9 +307,21 @@ CREATE TABLE IF NOT EXISTS os (
     exec INTEGER DEFAULT 0,
     rp INTEGER DEFAULT 0,
     rf INTEGER DEFAULT 0,
-    dt_conclusao TEXT
+    dt_conclusao TEXT,
+    arquivada BOOLEAN NOT NULL DEFAULT FALSE
 )
 ''')
+
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS os_paint (
+        id BIGSERIAL PRIMARY KEY,
+        os_id INTEGER NOT NULL REFERENCES os(id) ON DELETE RESTRICT,
+        ano INTEGER NOT NULL,
+        projeto_paint_id INTEGER NOT NULL REFERENCES projeto_paint(id) ON DELETE RESTRICT,
+        criado_em TIMESTAMP NOT NULL DEFAULT NOW(),
+        CONSTRAINT uq_os_paint_os_ano UNIQUE (os_id, ano)
+    );
+    """)
 
     cur.execute("""
     CREATE TABLE IF NOT EXISTS delegacoes (
@@ -239,6 +344,7 @@ CREATE TABLE IF NOT EXISTS os (
         data DATE,
         item_paint TEXT,
         os_codigo TEXT,
+        os_paint_id BIGINT REFERENCES os_paint(id) ON DELETE RESTRICT,
         atividade TEXT,
         duracao TEXT,
         hora_inicio TIME,
@@ -410,8 +516,8 @@ def executar_seed():
     for it in ITEMS_PAINT:
         try:
             cur.execute(
-                'INSERT INTO projeto_paint (classificacao, item_paint, tipo_atividade, objeto, objetivo_geral, dt_ini, dt_fim, hh_atual) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)',
-                ('Obrigatório', it, '', '', '', None, None, 0))
+                'INSERT INTO projeto_paint (ano, classificacao, item_paint, tipo_atividade, objeto, objetivo_geral, dt_ini, dt_fim, hh_atual) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                (ano_atual(), 'Obrigatório', it, '', '', '', None, None, 0))
         except IntegrityError:
             con.rollback()
 
@@ -813,8 +919,8 @@ tr.analisado { background:#e6ffed; }
         <div class="dropdown">
         <a href="/admin_projetos">📂 Projetos</a>
         <a href="/painel_requisicoes">📊 Painel Reqs. Prev.</a>
-        <a href="/painel_audit">🔎 Painel Audit. 2026</a>
-        <a href="/painel_reqs_engenharia">🏗️ Painel  Reqs. Eng. 2026</a>
+        <a href="/painel_audit">🔎 Painel Audit</a>
+        <a href="/painel_reqs_engenharia">🏗️ Painel Reqs. Eng.</a>
         
         {% if perfil == 'admin' %}
         <a href="/visao">📉 Visão/h</a>
@@ -994,18 +1100,24 @@ def menu():
     con = get_db()
     cur = con.cursor()
 
+    ano = ano_atual()
     cur.execute("""
-        SELECT *
-        FROM os
-        WHERE 
+        SELECT o.*
+        FROM os o
+        WHERE
         (
-            equipe ILIKE %s OR
-            coordenacao ILIKE %s OR
-            supervisao ILIKE %s
+            o.equipe ILIKE %s OR
+            o.coordenacao ILIKE %s OR
+            o.supervisao ILIKE %s
         )
-        AND (status IS NULL OR status <> 'Concluido')
-        ORDER BY codigo
-    """, (f"%{user}%", f"%{user}%", f"%{user}%"))
+        AND (o.status IS NULL OR o.status <> 'Concluido')
+        AND COALESCE(o.arquivada,FALSE)=FALSE
+        AND EXISTS (
+            SELECT 1 FROM os_paint op
+            WHERE op.os_id=o.id AND op.ano=%s
+        )
+        ORDER BY o.codigo
+    """, (f"%{user}%", f"%{user}%", f"%{user}%", ano))
 
     oss = cur.fetchall()
 
@@ -1486,13 +1598,17 @@ def colaboradores():
             c.login,
             c.perfil,
             COALESCE(
-                ARRAY_AGG(DISTINCT h.item_paint)
-                FILTER (WHERE h.item_paint IS NOT NULL),
+                ARRAY_AGG(DISTINCT
+                    EXTRACT(YEAR FROM h.data)::int::text || ': ' ||
+                    COALESCE(p.item_paint, h.item_paint)
+                ) FILTER (WHERE COALESCE(p.item_paint, h.item_paint) IS NOT NULL),
                 '{}'
             ) AS projetos,
             COALESCE(SUM(h.duracao_minutos), 0) AS total_minutos
         FROM colaboradores c
         LEFT JOIN horas h ON h.colaborador_id = c.id
+        LEFT JOIN os_paint op ON op.id=h.os_paint_id
+        LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
         GROUP BY c.id
         ORDER BY c.nome
     """)
@@ -1619,13 +1735,16 @@ def colaborador_detalhes(cid):
     # -------------------------
     cur.execute("""
         SELECT
-            os_codigo,
-            item_paint,
-            SUM(duracao_minutos) AS minutos
-        FROM horas
-        WHERE colaborador_id = %s
-        GROUP BY os_codigo, item_paint
-        ORDER BY item_paint, os_codigo
+            EXTRACT(YEAR FROM h.data)::int AS ano,
+            h.os_codigo,
+            COALESCE(p.item_paint,h.item_paint) AS item_paint,
+            SUM(h.duracao_minutos) AS minutos
+        FROM horas h
+        LEFT JOIN os_paint op ON op.id=h.os_paint_id
+        LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        WHERE h.colaborador_id = %s
+        GROUP BY EXTRACT(YEAR FROM h.data), h.os_codigo, COALESCE(p.item_paint,h.item_paint)
+        ORDER BY ano DESC, item_paint, h.os_codigo
     """, (cid,))
     por_os = cur.fetchall()
 
@@ -1634,12 +1753,15 @@ def colaborador_detalhes(cid):
     # -------------------------
     cur.execute("""
         SELECT
-            item_paint,
-            SUM(duracao_minutos) AS minutos
-        FROM horas
-        WHERE colaborador_id = %s
-        GROUP BY item_paint
-        ORDER BY item_paint
+            EXTRACT(YEAR FROM h.data)::int AS ano,
+            COALESCE(p.item_paint,h.item_paint) AS item_paint,
+            SUM(h.duracao_minutos) AS minutos
+        FROM horas h
+        LEFT JOIN os_paint op ON op.id=h.os_paint_id
+        LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        WHERE h.colaborador_id = %s
+        GROUP BY EXTRACT(YEAR FROM h.data), COALESCE(p.item_paint,h.item_paint)
+        ORDER BY ano DESC, item_paint
     """, (cid,))
     por_paint = cur.fetchall()
 
@@ -1663,11 +1785,12 @@ def colaborador_detalhes(cid):
     <div style='width:45%;'>
         <h4>Total por Item PAINT</h4>
         <table>
-            <tr><th>Item</th><th>Total (HH:MM)</th></tr>
+            <tr><th>Exercício</th><th>Item</th><th>Total (HH:MM)</th></tr>
     """
     for r in por_paint:
         html += f"""
         <tr>
+            <td>{r['ano']}</td>
             <td>{r['item_paint'] or '-'}</td>
             <td>{minutos_para_hhmm(r['minutos'])}</td>
         </tr>
@@ -1679,11 +1802,12 @@ def colaborador_detalhes(cid):
     <div style='width:50%;'>
         <h4>Total por O.S. (agrupado por Item PAINT)</h4>
         <table>
-            <tr><th>OS</th><th>Item PAINT</th><th>Total (HH:MM)</th></tr>
+            <tr><th>Exercício</th><th>OS</th><th>Item PAINT</th><th>Total (HH:MM)</th></tr>
     """
     for r in por_os:
         html += f"""
         <tr>
+            <td>{r['ano']}</td>
             <td>{r['os_codigo'] or '-'}</td>
             <td>{r['item_paint'] or '-'}</td>
             <td>{minutos_para_hhmm(r['minutos'])}</td>
@@ -1703,7 +1827,7 @@ def colaborador_detalhes(cid):
 from datetime import datetime
 
 # -------------------------
-# Editar Projeto PAINT
+# Editar Projeto PAINT (registro anual identificado por ID)
 # -------------------------
 @app.route('/projeto/edit/<int:id>', methods=['GET', 'POST'])
 def editar_projeto(id):
@@ -1714,119 +1838,89 @@ def editar_projeto(id):
 
     con = get_db()
     cur = con.cursor()
-
     cur.execute("SELECT * FROM projeto_paint WHERE id = %s", (id,))
     projeto = cur.fetchone()
-
     if not projeto:
         con.close()
         return "Projeto não encontrado", 404
 
-    item_antigo = projeto["item_paint"]
-
     if request.method == 'POST':
         classificacao = request.form.get('classificacao')
-        item_novo = request.form.get('item_paint')
+        item_novo = (request.form.get('item_paint') or '').strip()
         tipo = request.form.get('tipo_atividade')
         objeto = request.form.get('objeto')
         objetivo = request.form.get('objetivo')
         dt_ini = request.form.get('dt_ini') or None
         dt_fim = request.form.get('dt_fim') or None
-        hh_atual = request.form.get('hh_atual') or 0
+        try:
+            hh_atual = int(request.form.get('hh_atual') or 0)
+            if hh_atual < 0:
+                raise ValueError
+        except ValueError:
+            con.close()
+            return "HH Atual deve ser um número inteiro não negativo.", 400
         obs = request.form.get('obs')
 
         try:
-            # ---- atualiza projeto ----
             cur.execute("""
                 UPDATE projeto_paint
-                SET classificacao=%s, item_paint=%s, tipo_atividade=%s, objeto=%s,
-                    objetivo_geral=%s, dt_ini=%s, dt_fim=%s, hh_atual=%s, obs=%s
+                SET classificacao=%s, item_paint=%s, tipo_atividade=%s,
+                    objeto=%s, objetivo_geral=%s, dt_ini=%s, dt_fim=%s,
+                    hh_atual=%s, obs=%s
                 WHERE id=%s
-            """, (classificacao, item_novo, tipo, objeto,
-                  objetivo, dt_ini, dt_fim, hh_atual, obs, id))
+            """, (classificacao, item_novo, tipo, objeto, objetivo,
+                  dt_ini, dt_fim, hh_atual, obs, id))
 
-            # ---- CASCADE MANUAL ----
-            if item_antigo != item_novo:
-                cur.execute(
-                    "UPDATE os SET item_paint=%s WHERE item_paint=%s",
-                    (item_novo, item_antigo)
+            # Atualiza somente o rótulo legado dos lançamentos deste projeto.
+            # Não altera os.item_paint, pois uma mesma O.S. pode estar ligada
+            # a itens diferentes em exercícios distintos.
+            cur.execute("""
+                UPDATE horas
+                SET item_paint=%s
+                WHERE os_paint_id IN (
+                    SELECT id FROM os_paint WHERE projeto_paint_id=%s
                 )
-                cur.execute(
-                    "UPDATE horas SET item_paint=%s WHERE item_paint=%s",
-                    (item_novo, item_antigo)
-                )
-
+            """, (item_novo, id))
             con.commit()
-
         except Exception as e:
             con.rollback()
             con.close()
-            return f"Erro ao atualizar projeto: {e}"
+            return f"Erro ao atualizar projeto: {e}", 400
 
+        ano = projeto['ano']
         con.close()
-        return redirect('/paint')
+        return redirect(f'/paint?ano={ano}')
 
     con.close()
-
-    # ----- FORMULÁRIO HTML PRÉ-PREENCHIDO -----
-
     html = f"""
-    <h3>Editar Projeto PAINT – {projeto['item_paint']}</h3>
-
+    <h3>Editar Projeto PAINT {projeto['ano']} – {projeto['item_paint']}</h3>
     <form method='post'>
+      <div>Exercício: <b>{projeto['ano']}</b> (não editável)</div>
       <div>Classificação:
         <select name='classificacao'>
-            <option value='Prioritário'  {"selected" if projeto["classificacao"] == "Prioritário" else ""}>Prioritário</option>
-            <option value='Obrigatório'  {"selected" if projeto["classificacao"] == "Obrigatório" else ""}>Obrigatório</option>
-            <option value='Complementar' {"selected" if projeto["classificacao"] == "Complementar" else ""}>Complementar</option>
-            <option value='Novo'         {"selected" if projeto["classificacao"] == "Novo" else ""}>Novo</option>
+          <option value='Prioritário' {'selected' if projeto['classificacao']=='Prioritário' else ''}>Prioritário</option>
+          <option value='Obrigatório' {'selected' if projeto['classificacao']=='Obrigatório' else ''}>Obrigatório</option>
+          <option value='Complementar' {'selected' if projeto['classificacao']=='Complementar' else ''}>Complementar</option>
+          <option value='Novo' {'selected' if projeto['classificacao']=='Novo' else ''}>Novo</option>
         </select>
       </div>
-
-      <div>Item PAINT:
-        <input name='item_paint' value='{projeto["item_paint"]}' required>
-      </div>
-
-      <div>Tipo de Atividade:
-        <input name='tipo_atividade' value='{projeto["tipo_atividade"] or ""}'>
-      </div>
-
-      <div>Objeto:
-        <textarea name='objeto' rows='3'>{projeto["objeto"] or ""}</textarea>
-      </div>
-
-      <div>Objetivo Geral:
-        <textarea name='objetivo' rows='3'>{projeto["objetivo_geral"] or ""}</textarea>
-      </div>
-
-      <div>Data Inicial:
-        <input type='date' name='dt_ini' value='{projeto["dt_ini"] or ""}'>
-      </div>
-
-      <div>Data Final:
-        <input type='date' name='dt_fim' value='{projeto["dt_fim"] or ""}'>
-      </div>
-
-      <div>HH Atual:
-        <input type='number' name='hh_atual' value='{projeto["hh_atual"] or 0}'>
-      </div>
-
-      <div>Observações:
-        <textarea name='obs' rows='4'>{projeto["obs"] or ""}</textarea>
-      </div>
-
+      <div>Item PAINT: <input name='item_paint' value='{projeto['item_paint']}' required></div>
+      <div>Tipo de Atividade: <input name='tipo_atividade' value='{projeto['tipo_atividade'] or ''}'></div>
+      <div>Objeto: <textarea name='objeto' rows='3'>{projeto['objeto'] or ''}</textarea></div>
+      <div>Objetivo Geral: <textarea name='objetivo' rows='3'>{projeto['objetivo_geral'] or ''}</textarea></div>
+      <div>Data Inicial: <input type='date' name='dt_ini' value='{projeto['dt_ini'] or ''}'></div>
+      <div>Data Final: <input type='date' name='dt_fim' value='{projeto['dt_fim'] or ''}'></div>
+      <div>HH Atual: <input type='number' min='0' step='1' name='hh_atual' value='{projeto['hh_atual'] or 0}' required></div>
+      <div>Observações: <textarea name='obs' rows='4'>{projeto['obs'] or ''}</textarea></div>
       <button class='btn'>Salvar alterações</button>
-      <a class='btn' href='/paint'>Voltar</a>
+      <a class='btn' href='/paint?ano={projeto['ano']}'>Voltar</a>
     </form>
     """
-
-    return render_template_string(
-        BASE.replace("{% block content %}{% endblock %}", html),
-        user=session['user'], perfil=session['perfil']
-    )
+    return render_template_string(BASE.replace("{% block content %}{% endblock %}", html),
+                                  user=session['user'], perfil=session['perfil'])
 
 # -------------------------
-# Projetos PAINT - list / add
+# Projetos PAINT - list / add por exercício
 # -------------------------
 @app.route('/paint', methods=['GET', 'POST'])
 def paint():
@@ -1835,173 +1929,113 @@ def paint():
     if session['perfil'] != 'admin':
         return 'Acesso negado'
 
+    ano = int(request.form.get('ano') or request.args.get('ano') or ano_atual())
     con = get_db()
     cur = con.cursor()
 
-    # ---------------- SALVAR NOVO PROJETO ----------------
     if request.method == 'POST':
         classificacao = request.form.get('classificacao')
-        item = request.form.get('item_paint')
+        item = (request.form.get('item_paint') or '').strip()
         tipo = request.form.get('tipo_atividade')
         objeto = request.form.get('objeto')
         objetivo = request.form.get('objetivo')
         dt_ini = request.form.get('dt_ini') or None
         dt_fim = request.form.get('dt_fim') or None
-
         try:
+            hh_atual = int(request.form.get('hh_atual') or 0)
+            if hh_atual < 0 or not item:
+                raise ValueError
             cur.execute("""
                 INSERT INTO projeto_paint
-                (classificacao, item_paint, tipo_atividade, objeto, objetivo_geral, dt_ini, dt_fim)
-                VALUES (%s,%s,%s,%s,%s,%s,%s)
-            """, (classificacao, item, tipo, objeto, objetivo, dt_ini, dt_fim))
+                    (ano, classificacao, item_paint, tipo_atividade, objeto,
+                     objetivo_geral, dt_ini, dt_fim, hh_atual)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            """, (ano, classificacao, item, tipo, objeto, objetivo,
+                  dt_ini, dt_fim, hh_atual))
             con.commit()
-        except Exception:
+        except Exception as e:
             con.rollback()
+            con.close()
+            return f"Não foi possível cadastrar o item do PAINT {ano}: {e}", 400
 
-    # ---------------- BUSCAR PROJETOS ----------------
-    cur.execute("""
-        SELECT *
-        FROM projeto_paint
-        ORDER BY item_paint
-    """)
+    cur.execute("SELECT * FROM projeto_paint WHERE ano=%s ORDER BY item_paint", (ano,))
     projetos = cur.fetchall()
 
-    # ---------------- SOMATÓRIO DE HORAS (UMA QUERY) ----------------
     cur.execute("""
-        SELECT
-            item_paint,
-            SUM(
-                (SPLIT_PART(duracao, ':', 1)::int * 60) +
-                 SPLIT_PART(duracao, ':', 2)::int
-            ) AS minutos
-        FROM horas
-        GROUP BY item_paint
-    """)
-    horas_rows = cur.fetchall()
+        SELECT op.projeto_paint_id,
+               SUM(COALESCE(h.duracao_minutos,0)) AS minutos
+        FROM os_paint op
+        JOIN horas h ON h.os_paint_id = op.id
+        WHERE op.ano=%s
+        GROUP BY op.projeto_paint_id
+    """, (ano,))
+    mapa_horas = {r['projeto_paint_id']: (r['minutos'] or 0) for r in cur.fetchall()}
 
-    # mapa item_paint -> minutos
-    mapa_horas = {
-        r["item_paint"]: r["minutos"] or 0
-        for r in horas_rows
-    }
-
+    cur.execute("SELECT DISTINCT ano FROM projeto_paint ORDER BY ano DESC")
+    anos_disponiveis = [r['ano'] for r in cur.fetchall()]
+    if ano not in anos_disponiveis:
+        anos_disponiveis.append(ano)
+        anos_disponiveis.sort(reverse=True)
     con.close()
 
-    # ---------------- HTML ----------------
-    html = "<h3>Cadastrar Projeto PAINT</h3>"
+    html = f"<h3>Gestão do PAINT — Exercício {ano}</h3>"
+    html += "<form method='get' style='max-width:260px;'>"
+    html += "<label>Exercício para consultar:</label><select name='ano' onchange='this.form.submit()'>"
+    for a in anos_disponiveis:
+        html += f"<option value='{a}' {'selected' if a==ano else ''}>{a}</option>"
+    html += "</select></form>"
+    html += f"<p>O exercício atual do sistema é <b>{ano_atual()}</b>. Novos lançamentos de horas usam automaticamente esse exercício.</p>"
     html += """
-    <form method='post'>
-      <div>Classificação:
-        <select name='classificacao'>
-          <option value="Obrigatório">Obrigatório</option>
-          <option value="Prioritário">Prioritário</option>
-          <option value="Complementar">Complementar</option>
-          <option value="Novo">Novo</option>
-        </select>
-      </div>
-      <div>Item PAINT (ex: O-1): <input name='item_paint' required></div>
-      <div>Tipo de Atividade: <input name='tipo_atividade'></div>
-      <div>Objeto: <input name='objeto'></div>
-      <div>Objetivo Geral: <input name='objetivo'></div>
-      <div>Data Inicial: <input type='date' name='dt_ini'></div>
-      <div>Data Final: <input type='date' name='dt_fim'></div>
-      <div><button class='btn'>Adicionar</button></div>
-    </form>
-    """
-
-    # ---------------- IMPORTAÇÃO EM LOTE ----------------
-    html += """
+    <details open>
+      <summary><b>Cadastrar item PAINT</b></summary>
+      <form method='post'>
+        <input type='hidden' name='ano' value='__ANO__'>
+        <div>Classificação:
+          <select name='classificacao'>
+            <option value='Obrigatório'>Obrigatório</option>
+            <option value='Prioritário'>Prioritário</option>
+            <option value='Complementar'>Complementar</option>
+            <option value='Novo'>Novo</option>
+          </select>
+        </div>
+        <div>Item PAINT: <input name='item_paint' required></div>
+        <div>Tipo de Atividade: <input name='tipo_atividade'></div>
+        <div>Objeto: <textarea name='objeto' rows='2'></textarea></div>
+        <div>Objetivo Geral: <textarea name='objetivo' rows='2'></textarea></div>
+        <div>Data Inicial: <input type='date' name='dt_ini'></div>
+        <div>Data Final: <input type='date' name='dt_fim'></div>
+        <div>HH Atual: <input type='number' min='0' step='1' name='hh_atual' value='0'></div>
+        <button class='btn'>Adicionar</button>
+      </form>
+    </details>
     <h3>Importar múltiplos Projetos PAINT</h3>
     <form method='post' action='/paint/import'>
-        <p>Cole os dados abaixo (uma linha por projeto, separando colunas por TAB ou ;):</p>
-        <textarea name='bulk_data' rows='15' style='width:100%'></textarea>
-        <div><button class='btn'>Importar Projetos</button></div>
+      <input type='hidden' name='ano' value='__ANO__'>
+      <p>Cole uma linha por projeto, separando colunas por TAB. Formato: Classificação, Item, Tipo, Objeto, Objetivo, Data Inicial, Data Final, HH Atual.</p>
+      <textarea name='bulk_data' rows='10' style='width:100%'></textarea>
+      <button class='btn'>Importar projetos</button>
     </form>
-    """
-
-    # ---------------- LISTAGEM ----------------
-    html += "<h4>Projetos cadastrados</h4>"
-    html += """
-    <input type="text" id="searchPaint" placeholder="Pesquisar projetos..."
-           style="width:100%; padding:6px; margin:8px 0;">
-
-    <script>
-    document.getElementById("searchPaint").addEventListener("keyup", function() {
-        let filter = this.value.toLowerCase();
-        let rows = document.querySelectorAll("#tabelaPaint tbody tr");
-        rows.forEach(row => {
-            row.style.display = row.innerText.toLowerCase().includes(filter) ? "" : "none";
-        });
-    });
-    </script>
-    """
-
-    html += """
-    <div style="margin-bottom:10px;">
-        <a class='btn btn-danger' href='/projeto/delete_all'
-           onclick="return confirm('Deseja realmente excluir TODOS os Projetos PAINT?');">
-           Excluir todos
-        </a>
-    </div>
-    """
-
-    html += """
-    <table id="tabelaPaint">
-      <tr>
-        <th>Item</th>
-        <th>Classif.</th>
-        <th>Tipo</th>
-        <th>Dt. Início</th>
-        <th>Dt. Fim</th>
-        <th>HH Atual</th>
-        <th>HH Executada</th>
-        <th>% Executado</th>
-        <th>Ações</th>
-      </tr>
-    """
+    <h4>Projetos cadastrados</h4>
+    <input type='text' id='searchPaint' placeholder='Pesquisar projetos...' style='width:100%;padding:6px;margin:8px 0;'>
+    <table id='tabelaPaint'>
+      <thead><tr><th>Item</th><th>Classif.</th><th>Tipo</th><th>Dt. Início</th><th>Dt. Fim</th><th>HH Atual</th><th>HH Executada</th><th>% Executado</th><th>Ações</th></tr></thead><tbody>
+    """.replace('__ANO__', str(ano))
 
     for p in projetos:
-        minutos = mapa_horas.get(p["item_paint"], 0)
-
-        hh = minutos // 60
-        mm = minutos % 60
-        soma = f"{hh:02d}:{mm:02d}"
-
-        if p["hh_atual"] and p["hh_atual"] > 0:
-            total_prev = p["hh_atual"] * 60
-            percentual = (minutos / total_prev) * 100
-            percentual_fmt = f"{percentual:.2f}%"
-        else:
-            percentual_fmt = "0%"
-
+        minutos = int(mapa_horas.get(p['id'], 0) or 0)
+        soma = f"{minutos//60:02d}:{minutos%60:02d}"
+        percentual = (minutos / (int(p['hh_atual'] or 0) * 60) * 100) if p['hh_atual'] else 0
         html += f"""
         <tr>
-          <td>{p['item_paint']}</td>
-          <td>{p['classificacao']}</td>
-          <td>{p['tipo_atividade'] or ''}</td>
-          <td>{fmt(p['dt_ini'])}</td>
-          <td>{fmt(p['dt_fim'])}</td>
-          <td>{p['hh_atual']}</td>
-          <td>{soma}</td>
-          <td>{percentual_fmt}</td>
-          <td>
-            <a class='btn' href='/projeto/edit/{p["id"]}'>Editar</a>
-            <a class='btn btn-danger'
-               href='/projeto/delete/{p["id"]}'
-               onclick="return confirm('Excluir este projeto?');">
-               Excluir
-            </a>
-          </td>
-        </tr>
-        """
-
-    html += "</table>"
-
-    return render_template_string(
-        BASE.replace("{% block content %}{% endblock %}", html),
-        user=session['user'],
-        perfil=session['perfil']
-    )
+          <td>{p['item_paint']}</td><td>{p['classificacao'] or ''}</td>
+          <td>{p['tipo_atividade'] or ''}</td><td>{fmt(p['dt_ini'])}</td><td>{fmt(p['dt_fim'])}</td>
+          <td>{p['hh_atual'] or 0}</td><td>{soma}</td><td>{percentual:.2f}%</td>
+          <td><a class='btn' href='/projeto/edit/{p['id']}'>Editar</a>
+              <a class='btn btn-danger' href='/projeto/delete/{p['id']}' onclick="return confirm('Excluir este item PAINT?');">Excluir</a></td>
+        </tr>"""
+    html += "</tbody></table><script>document.getElementById('searchPaint').addEventListener('input',function(){let f=this.value.toLowerCase();document.querySelectorAll('#tabelaPaint tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(f)?'':'none');});</script>"
+    return render_template_string(BASE.replace("{% block content %}{% endblock %}", html),
+                                  user=session['user'], perfil=session['perfil'])
 
 from datetime import datetime
 
@@ -2015,95 +2049,65 @@ def paint_import():
     if session['perfil'] != 'admin':
         return 'Acesso negado'
 
-    data = request.form.get('bulk_data')
-    if not data:
-        return "Nenhum dado fornecido"
+    ano = int(request.form.get('ano') or ano_atual())
+    data = request.form.get('bulk_data', '')
+    if not data.strip():
+        return "Nenhum dado fornecido", 400
+
+    def conv_data(v):
+        v = (v or '').strip()
+        if not v or v == '***':
+            return None
+        for formato in ('%d/%m/%Y', '%Y-%m-%d'):
+            try:
+                return datetime.strptime(v, formato).date()
+            except ValueError:
+                pass
+        return None
 
     con = get_db()
     cur = con.cursor()
-
-    linhas = data.strip().splitlines()
-    inseridos = 0
-    ignorados = 0
-
-    def conv_data(d):
-        d = d.strip()
-        if not d or d == "***":
-            return None
-        try:
-            return datetime.strptime(d, "%d/%m/%Y").date()
-        except:
-            return None
-
-    for i, linha in enumerate(linhas):
-        linha = linha.strip()
-        if not linha:
+    inseridos = ignorados = 0
+    for i, linha in enumerate(data.strip().splitlines()):
+        if not linha.strip():
             continue
-
-        # ignora cabeçalho
-        if i == 0 and linha.lower().startswith("classificação"):
+        if i == 0 and 'classificação' in linha.lower():
             continue
-
-        # Google Sheets → TAB
-        cols = linha.split('\t')
-
-        if len(cols) < 6:
+        cols = linha.split('\t') if '\t' in linha else linha.split(';')
+        if len(cols) < 2:
             ignorados += 1
             continue
-
-        classificacao = cols[0].strip()
-        item_paint   = cols[1].strip()
-        tipo         = cols[2].strip()
-        objeto       = cols[3].strip()
-        objetivo     = cols[4].strip()
-        dt_ini       = conv_data(cols[5])
-
+        classificacao = cols[0].strip() or 'Obrigatório'
+        item = cols[1].strip()
+        tipo = cols[2].strip() if len(cols) > 2 else ''
+        objeto = cols[3].strip() if len(cols) > 3 else ''
+        objetivo = cols[4].strip() if len(cols) > 4 else ''
+        dt_ini = conv_data(cols[5]) if len(cols) > 5 else None
         dt_fim = conv_data(cols[6]) if len(cols) > 6 else None
-
-        # HH atual
-        hh_atual = 0
-        if len(cols) > 7 and cols[7].strip():
-            try:
-                hh_atual = int(float(cols[7].replace(",", ".")))
-            except:
-                hh_atual = 0
-
-        if not item_paint:
+        try:
+            hh_atual = int(float(cols[7].replace(',', '.'))) if len(cols) > 7 and cols[7].strip() else 0
+        except ValueError:
+            hh_atual = 0
+        if not item or hh_atual < 0:
             ignorados += 1
             continue
-
+        cur.execute("SAVEPOINT paint_import_linha")
         try:
             cur.execute("""
                 INSERT INTO projeto_paint
-                (classificacao, item_paint, tipo_atividade, objeto,
-                 objetivo_geral, dt_ini, dt_fim, hh_atual)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
-            """, (
-                classificacao,
-                item_paint,
-                tipo,
-                objeto,
-                objetivo,
-                dt_ini,
-                dt_fim,
-                hh_atual
-            ))
+                    (ano, classificacao, item_paint, tipo_atividade, objeto,
+                     objetivo_geral, dt_ini, dt_fim, hh_atual)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            """, (ano, classificacao, item, tipo, objeto, objetivo, dt_ini, dt_fim, hh_atual))
+            cur.execute("RELEASE SAVEPOINT paint_import_linha")
             inseridos += 1
-
-        except IntegrityError:
-            con.rollback()
+        except Exception:
+            cur.execute("ROLLBACK TO SAVEPOINT paint_import_linha")
+            cur.execute("RELEASE SAVEPOINT paint_import_linha")
             ignorados += 1
-            continue
-
     con.commit()
     con.close()
-
-    return f"""
-    <h3>Importação concluída</h3>
-    <p>✅ Inseridos: <b>{inseridos}</b></p>
-    <p>⚠️ Ignorados (duplicados ou inválidos): <b>{ignorados}</b></p>
-    <a href="/paint">Voltar</a>
-    """
+    return f"<h3>Importação do PAINT {ano} concluída</h3><p>Inseridos: <b>{inseridos}</b></p><p>Ignorados (duplicados ou inválidos): <b>{ignorados}</b></p><a href='/paint?ano={ano}'>Voltar</a>"
 
 @app.route('/projeto/delete/<int:id>')
 def projeto_delete(id):
@@ -2111,14 +2115,21 @@ def projeto_delete(id):
         return redirect('/')
     if session['perfil'] != 'admin':
         return 'Acesso negado'
-
     con = get_db()
     cur = con.cursor()
+    cur.execute("SELECT ano FROM projeto_paint WHERE id=%s", (id,))
+    projeto = cur.fetchone()
+    if not projeto:
+        con.close()
+        return "Projeto não encontrado", 404
+    cur.execute("SELECT COUNT(*) AS qtd FROM os_paint WHERE projeto_paint_id=%s", (id,))
+    if cur.fetchone()['qtd']:
+        con.close()
+        return "Não é possível excluir: este item PAINT já possui vínculo com O.S. ou histórico anual. Edite ou mantenha o registro.", 409
     cur.execute("DELETE FROM projeto_paint WHERE id=%s", (id,))
     con.commit()
     con.close()
-    return redirect('/paint')
-
+    return redirect(f"/paint?ano={projeto['ano']}")
 
 @app.route('/projeto/delete_all')
 def delete_all_projetos():
@@ -2126,16 +2137,25 @@ def delete_all_projetos():
         return redirect('/')
     if session['perfil'] != 'admin':
         return 'Acesso negado'
-
+    ano = int(request.args.get('ano') or ano_atual())
     con = get_db()
     cur = con.cursor()
-    cur.execute("DELETE FROM projeto_paint")
+    cur.execute("""
+        SELECT COUNT(*) AS qtd
+        FROM projeto_paint p
+        JOIN os_paint op ON op.projeto_paint_id=p.id
+        WHERE p.ano=%s
+    """, (ano,))
+    if cur.fetchone()['qtd']:
+        con.close()
+        return f"Não é possível excluir o PAINT {ano}: existem O.S. vinculadas e histórico associado.", 409
+    cur.execute("DELETE FROM projeto_paint WHERE ano=%s", (ano,))
     con.commit()
     con.close()
-    return redirect('/paint')
+    return redirect(f'/paint?ano={ano}')
 
 # -------------------------
-# OS - list / add
+# OS - list / add (vínculo por exercício)
 # -------------------------
 @app.route('/os', methods=['GET', 'POST'])
 def os_page():
@@ -2144,210 +2164,110 @@ def os_page():
     if session['perfil'] != 'admin':
         return 'Acesso negado'
 
+    ano = ano_atual()
+    arquivadas = request.args.get('arquivadas') == '1'
     con = get_db()
     cur = con.cursor()
-
-    # Carrega colaboradores
     cur.execute('SELECT nome FROM colaboradores ORDER BY nome')
     colabs = [r['nome'] for r in cur.fetchall()]
+    cur.execute('SELECT id, item_paint FROM projeto_paint WHERE ano=%s ORDER BY item_paint', (ano,))
+    items = cur.fetchall()
 
     if request.method == 'POST':
-        codigo = request.form.get('codigo')
-        item = request.form.get('item_paint')
-        resumo = request.form.get('resumo')
-        unidade = ", ".join(request.form.getlist("unidade"))
-        supervisao = ", ".join(request.form.getlist('supervisao'))
-        coordenacao = ", ".join(request.form.getlist('coordenacao'))
-        equipe = ", ".join(request.form.getlist('equipe'))
+        codigo = (request.form.get('codigo') or '').strip()
+        projeto_id = request.form.get('projeto_paint_id')
+        resumo = request.form.get('resumo') or ''
+        unidade = ', '.join(request.form.getlist('unidade'))
+        supervisao = ', '.join(request.form.getlist('supervisao'))
+        coordenacao = ', '.join(request.form.getlist('coordenacao'))
+        equipe = ', '.join(request.form.getlist('equipe'))
         observacao = request.form.get('observacao')
         status = request.form.get('status')
-
-        plan = 1 if request.form.get('plan') == 'on' else 0
-        exec_ = 1 if request.form.get('exec') == 'on' else 0
-        rp = 1 if request.form.get('rp') == 'on' else 0
-        rf = 1 if request.form.get('rf') == 'on' else 0
-
-        dt_inicio = request.form.get("dt_inicio") or None
-        dt_previsao_fim = request.form.get("dt_previsao_fim") or None
-        dt_conclusao = request.form.get("dt_conclusao") or None
-
+        plan = 1 if request.form.get('plan') else 0
+        exec_ = 1 if request.form.get('exec') else 0
+        rp = 1 if request.form.get('rp') else 0
+        rf = 1 if request.form.get('rf') else 0
+        dt_inicio = request.form.get('dt_inicio') or None
+        dt_previsao_fim = request.form.get('dt_previsao_fim') or None
+        dt_conclusao = request.form.get('dt_conclusao') or None
         try:
-            cur.execute(
-                '''INSERT INTO os
-                (codigo,item_paint,resumo,unidade,supervisao,coordenacao,equipe,
-                 observacao,status,plan,exec,rp,rf,dt_inicio,dt_previsao_fim,dt_conclusao)
-                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)''',
-                (codigo, item, resumo, unidade, supervisao, coordenacao, equipe,
-                 observacao, status, plan, exec_, rp, rf,
-                 dt_inicio, dt_previsao_fim, dt_conclusao)
-            )
+            cur.execute('SELECT item_paint FROM projeto_paint WHERE id=%s AND ano=%s', (projeto_id, ano))
+            projeto = cur.fetchone()
+            if not projeto:
+                raise ValueError(f'Selecione um item do PAINT {ano}.')
+            cur.execute("""
+                INSERT INTO os
+                    (codigo,item_paint,resumo,unidade,supervisao,coordenacao,equipe,
+                     observacao,status,plan,exec,rp,rf,dt_inicio,dt_previsao_fim,dt_conclusao,arquivada)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,FALSE)
+                RETURNING id
+            """, (codigo, projeto['item_paint'], resumo, unidade, supervisao,
+                  coordenacao, equipe, observacao, status, plan, exec_, rp, rf,
+                  dt_inicio, dt_previsao_fim, dt_conclusao))
+            os_id = cur.fetchone()['id']
+            salvar_vinculo_os_paint(cur, os_id, int(projeto_id), ano)
             con.commit()
-        except IntegrityError:
+        except Exception as e:
             con.rollback()
+            con.close()
+            return f"Não foi possível cadastrar a O.S.: {e}", 400
 
-    # Lista OS
-    cur.execute('SELECT * FROM os ORDER BY codigo')
+    cur.execute("""
+        SELECT o.*,
+               p.item_paint AS item_paint_exercicio,
+               op.id AS os_paint_id
+        FROM os o
+        LEFT JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        WHERE COALESCE(o.arquivada,FALSE)=%s
+        ORDER BY o.codigo
+    """, (ano, arquivadas))
     rows = cur.fetchall()
-
-    # Lista itens PAINT
-    cur.execute('SELECT item_paint FROM projeto_paint ORDER BY item_paint')
-    items = [r['item_paint'] for r in cur.fetchall()]
-
     con.close()
 
-    html = '<h3>Cadastrar O.S</h3>'
+    html = f"<h3>Cadastro de O.S. — PAINT {ano}</h3>"
+    html += f"<p>Uma O.S. pode ter somente um item PAINT por exercício. O vínculo de outros anos é preservado.</p>"
     html += "<form method='post'>"
-    html += "<div>Código (ex: OS-001): <input name='codigo' required></div>"
-
-    html += "<div>Item PAINT: <select name='item_paint'>"
+    html += "<div>Código: <input name='codigo' required></div>"
+    html += "<div>Item PAINT: <select name='projeto_paint_id' required><option value=''>Selecione</option>"
     for it in items:
-        html += f"<option value='{it}'>{it}</option>"
+        html += f"<option value='{it['id']}'>{it['item_paint']}</option>"
     html += "</select></div>"
-
-    html += "<div>Resumo: <input name='resumo' style='width:300px'></div>"
-
+    html += "<div>Resumo: <input name='resumo'></div>"
     html += """
-    <div>
-        Unidade:
-        <select name='unidade' multiple size='5'>
-            <option value='DAC'>DAC</option>
-            <option value='DIRAE'>DIRAE</option>
-            <option value='DMAD'>DMAD</option>
-            <option value='DOSE'>DOSE</option>
-            <option value='DACGR'>DACGR</option>
-        </select>
+    <div>Unidade:
+      <select name='unidade' multiple size='5'>
+        <option>DAC</option><option>DIRAE</option><option>DMAD</option><option>DOSE</option><option>DACGR</option>
+      </select>
     </div>
     """
-
-    html += "<div>Supervisão:<br><select name='supervisao' multiple size='6' style='width:260px'>"
-    for c in colabs:
-        html += f"<option value='{c}'>{c}</option>"
+    html += "<div>Supervisão:<br><select name='supervisao' multiple size='6'>"
+    for c in colabs: html += f"<option>{c}</option>"
+    html += "</select></div><div>Coordenação:<br><select name='coordenacao' multiple size='6'>"
+    for c in colabs: html += f"<option>{c}</option>"
+    html += "</select></div><div>Equipe:<br><select name='equipe' multiple size='7'>"
+    for c in colabs: html += f"<option>{c}</option>"
     html += "</select></div>"
-
-    html += "<div>Coordenação:<br><select name='coordenacao' multiple size='6' style='width:260px'>"
-    for c in colabs:
-        html += f"<option value='{c}'>{c}</option>"
-    html += "</select></div>"
-
-    html += "<div>Equipe:<br><select name='equipe' multiple size='7' style='width:260px'>"
-    for c in colabs:
-        html += f"<option value='{c}'>{c}</option>"
-    html += "</select></div>"
-
     html += "<div>Observação: <input name='observacao'></div>"
     html += "<div>Status: <select name='status'><option>Andamento</option><option>RP-Syria</option><option>RP-MariaCristina</option><option>Concluido</option></select></div>"
-
-    html += "<div>Flags: \
-        <label><input type='checkbox' name='plan'> PLAN</label> \
-        <label><input type='checkbox' name='exec'> EXEC</label> \
-        <label><input type='checkbox' name='rp'> RP</label> \
-        <label><input type='checkbox' name='rf'> RF</label></div>"
-
-    html += "<div>Data início: <input type='date' name='dt_inicio'></div>"
-    html += "<div>Previsão fim: <input type='date' name='dt_previsao_fim'></div>"
-    html += "<div>Data conclusão: <input type='date' name='dt_conclusao'></div>"
-
-    html += "<div><button class='btn'>Adicionar OS</button></div>"
-    html += "</form>"
-
-    # Pesquisa
-    html += """
-    <div style="margin: 15px 0;">
-        <input type="text" id="searchInput" placeholder="Pesquisar..."
-               style="padding:8px;width:100%;font-size:16px;">
-    </div>
-
-    <script>
-    document.addEventListener("DOMContentLoaded", function() {
-        const input = document.getElementById("searchInput");
-
-        input.addEventListener("keyup", function() {
-            let filter = input.value.toLowerCase();
-            let rows = document.querySelectorAll("#tabelaOS tbody tr");
-
-            rows.forEach(row => {
-                let text = row.innerText.toLowerCase();
-                row.style.display = text.includes(filter) ? "" : "none";
-            });
-        });
-    });
-    </script>
-    """
-
-    html += """
-    <h4>O.S cadastradas</h4>
-    
-    <div style="margin-bottom:15px; display:flex; gap:10px;">
-        <a class='btn' href='/os/import'
-           style="background:#2563eb; color:white; padding:6px 12px; border-radius:6px; text-decoration:none;">
-           ⬆ Importar
-        </a>
-    
-        <a class='btn btn-danger' href='/os/delete_all'
-           style="background:#dc2626; color:white; padding:6px 12px; border-radius:6px; text-decoration:none;"
-           onclick="return confirm('⚠ Deseja realmente EXCLUIR TODAS as O.S? Essa ação não pode ser desfeita!');">
-           🗑 Excluir Todas
-        </a>
-    </div>
-    """
-
-    html += """
-    <table id="tabelaOS">
-    <thead>
-    <tr>
-        <th>Código</th>
-        <th>Item PAINT</th>
-        <th>Resumo</th>
-        <th>Status</th>
-        <th>Início</th>
-        <th>Prev. Fim</th>
-        <th>Prazo</th>
-        <th>Restante</th>
-        <th>PLAN</th>
-        <th>EXEC</th>
-        <th>RP</th>
-        <th>RF</th>
-        <th>Ações</th>
-    </tr>
-    </thead>
-    <tbody>
-    """
-
+    html += "<div>Flags: <label><input type='checkbox' name='plan'> PLAN</label> <label><input type='checkbox' name='exec'> EXEC</label> <label><input type='checkbox' name='rp'> RP</label> <label><input type='checkbox' name='rf'> RF</label></div>"
+    html += "<div>Data início: <input type='date' name='dt_inicio'></div><div>Previsão fim: <input type='date' name='dt_previsao_fim'></div><div>Data conclusão: <input type='date' name='dt_conclusao'></div>"
+    html += "<button class='btn'>Adicionar O.S.</button></form>"
+    html += f"<div style='margin:15px 0;display:flex;gap:10px;'><a class='btn' href='/os?arquivadas={0 if arquivadas else 1}'>{'Ver ativas' if arquivadas else 'Ver arquivadas'}</a><a class='btn' href='/os/import'>Importar</a></div>"
+    html += f"<h4>O.S. {'arquivadas' if arquivadas else 'ativas'} — {ano}</h4><input id='searchInput' placeholder='Pesquisar...' style='width:100%;'>"
+    html += "<table id='tabelaOS'><thead><tr><th>Código</th><th>Item PAINT " + str(ano) + "</th><th>Resumo</th><th>Status</th><th>Início</th><th>Prev. Fim</th><th>Ações</th></tr></thead><tbody>"
     for r in rows:
-        prazo, restante = calcular_prazo(r['dt_inicio'], r['dt_previsao_fim'],r['dt_conclusao'])
+        fim = r['dt_previsao_fim'] or r.get('rf_dt_envio_sup')
+        prazo, restante = calcular_prazo(r['dt_inicio'], fim, r['dt_conclusao'])
+        item_atual = r['item_paint_exercicio'] or 'Não vinculado neste exercício'
         html += f"""
-        <tr>
-            <td>{r['codigo']}</td>
-            <td>{r['item_paint']}</td>
-            <td>{r['resumo']}</td>
-            <td>{r['status']}</td>
-            <td>{fmt(r['dt_inicio'])}</td>
-            <td>{fmt(r['dt_previsao_fim'])}</td>
-            <td>{prazo}</td>
-            <td>{restante}</td>
-            <td>{"<span style='color:#2563eb;font-size:18px;'>●</span>" if r['plan'] else "<span style='color:#dc2626;font-size:18px;'>●</span>"}</td>
-            <td>{"<span style='color:#2563eb;font-size:18px;'>●</span>" if r['exec'] else "<span style='color:#dc2626;font-size:18px;'>●</span>"}</td>
-            <td>{"<span style='color:#2563eb;font-size:18px;'>●</span>" if r['rp'] else "<span style='color:#dc2626;font-size:18px;'>●</span>"}</td>
-            <td>{"<span style='color:#2563eb;font-size:18px;'>●</span>" if r['rf'] else "<span style='color:#dc2626;font-size:18px;'>●</span>"}</td>
-            <td>
-                <a class='btn' href='/os/view/{r["id"]}'>Ver</a>
-                <a class='btn' href='/os/edit/{r["id"]}'>Editar</a>
-                <a class='btn btn-danger' href='/os/delete/{r["id"]}'
-                   onclick="return confirm('Deseja realmente excluir esta O.S?');">
-                   Excluir
-                </a>
-            </td>
-        </tr>
+        <tr><td>{r['codigo']}</td><td>{item_atual}</td><td>{r['resumo'] or ''}</td><td>{r['status'] or ''}</td>
+        <td>{fmt(r['dt_inicio'])}</td><td>{fmt(fim)}</td>
+        <td><a class='btn' href='/os/view/{r['id']}'>Ver</a> <a class='btn' href='/os/edit/{r['id']}'>Editar</a></td></tr>
         """
-
-    html += "</tbody></table>"
-
-    return render_template_string(
-        BASE.replace('{% block content %}{% endblock %}', html),
-        user=session['user'],
-        perfil=session['perfil'],
-        fmt=fmt
-    )
+    html += "</tbody></table><script>document.getElementById('searchInput').addEventListener('input',function(){let f=this.value.toLowerCase();document.querySelectorAll('#tabelaOS tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(f)?'':'none');});</script>"
+    return render_template_string(BASE.replace('{% block content %}{% endblock %}', html),
+                                  user=session['user'], perfil=session['perfil'])
 
 @app.route('/os/gestao')
 def os_gestao():
@@ -2359,7 +2279,16 @@ def os_gestao():
     con = get_db()
     cur = con.cursor()
 
-    cur.execute("SELECT * FROM os ORDER BY codigo")
+    ano = ano_atual()
+    cur.execute("""
+        SELECT o.*,
+               COALESCE(p.item_paint, 'Sem vínculo PAINT no exercício') AS item_paint
+        FROM os o
+        LEFT JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        WHERE COALESCE(o.arquivada,FALSE)=FALSE
+        ORDER BY o.codigo
+    """, (ano,))
     rows = cur.fetchall()
 
     con.close()
@@ -2552,10 +2481,11 @@ def os_rh():
 
     con = get_db()
     cur = con.cursor()
+    ano = ano_atual()
 
-    # JOIN entre OS e status por usuário
+    # O relatório acompanha somente O.S. vinculadas ao PAINT do exercício corrente.
     cur.execute("""
-        SELECT 
+        SELECT
             c.nome AS colaborador,
             o.codigo AS os_codigo,
             o.resumo,
@@ -2563,23 +2493,19 @@ def os_rh():
             s.observacao,
             COALESCE(SUM(h.duracao_minutos),0) AS total_min
         FROM os o
-        
-        JOIN colaboradores c ON 
+        JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        JOIN colaboradores c ON
             o.equipe ILIKE '%' || c.nome || '%' OR
             o.coordenacao ILIKE '%' || c.nome || '%' OR
             o.supervisao ILIKE '%' || c.nome || '%'
-        
         LEFT JOIN os_status_user s
-            ON s.os_codigo = o.codigo
-            AND s.colaborador = c.nome
-        
+            ON s.os_codigo = o.codigo AND s.colaborador = c.nome
         LEFT JOIN horas h
-            ON h.os_codigo = o.codigo
-            AND h.colaborador_id = c.id
-        
+            ON h.os_paint_id = op.id AND h.colaborador_id = c.id
+        WHERE COALESCE(o.arquivada,FALSE)=FALSE
         GROUP BY c.nome, o.codigo, o.resumo, s.status, s.observacao
         ORDER BY o.codigo, c.nome
-    """)
+    """, (ano,))
 
     rows = cur.fetchall()
     con.close()
@@ -2650,7 +2576,7 @@ def os_rh():
     </style>
 
     <div class="titulo-page">
-        Controle de Pessoal das Ordens de Serviço
+        Controle de Pessoal das Ordens de Serviço — PAINT {{ ano }}
     </div>
 
     <div class="filtro">
@@ -2709,7 +2635,8 @@ def os_rh():
     return render_template_string(
         BASE.replace('{% block content %}{% endblock %}', html),
         user=session['user'],
-        perfil=session['perfil']
+        perfil=session['perfil'],
+        ano=ano
     )
 
 @app.route('/os/delete/<int:id>')
@@ -2721,7 +2648,7 @@ def os_delete(id):
 
     con = get_db()
     cur = con.cursor()
-    cur.execute("DELETE FROM os WHERE id=%s", (id,))
+    cur.execute("UPDATE os SET arquivada=TRUE WHERE id=%s", (id,))
     con.commit()
     con.close()
     return redirect('/os')
@@ -2735,10 +2662,10 @@ def os_delete_all():
 
     con = get_db()
     cur = con.cursor()
-    cur.execute("DELETE FROM os")  # apaga todos os registros
+    cur.execute("UPDATE os SET arquivada=TRUE WHERE COALESCE(arquivada,FALSE)=FALSE")
     con.commit()
     con.close()
-    return redirect('/os')
+    return redirect('/os?arquivadas=1')
 
 
 from datetime import datetime
@@ -2787,49 +2714,64 @@ def os_view(id):
         # ---------------- FILTROS ----------------
         modo = request.args.get('modo', 'recentes')  # recentes | todos | mes
         mes = request.args.get('mes')
-        ano = datetime.now().year
-    
+        ano = int(request.args.get('ano') or ano_atual())
+
+        cur.execute("""
+            SELECT op.id AS os_paint_id, p.item_paint
+            FROM os_paint op
+            JOIN projeto_paint p ON p.id=op.projeto_paint_id
+            WHERE op.os_id=%s AND op.ano=%s
+        """, (id, ano))
+        vinculo_exercicio = cur.fetchone()
+        os_paint_id = vinculo_exercicio['os_paint_id'] if vinculo_exercicio else None
+
         # ---------------- QUERY DINÂMICA ----------------
         sql = """
             SELECT h.data, h.duracao_minutos, h.atividade, h.observacoes, c.nome as colaborador
             FROM horas h
             JOIN colaboradores c ON c.id = h.colaborador_id
-            WHERE h.os_codigo = %s
-            AND (
+            WHERE h.os_paint_id = %s
+              AND EXTRACT(YEAR FROM h.data) = %s
+              AND (
                 h.observacoes IS NULL
                 OR h.observacoes NOT ILIKE 'Lançamento automático%%'
-            )
+              )
         """
-        params = [os['codigo']]
-    
+        params = [os_paint_id, ano]
+
         if modo == 'mes' and mes:
-            sql += " AND EXTRACT(MONTH FROM h.data) = %s AND EXTRACT(YEAR FROM h.data) = %s"
-            params += [mes, ano]
-    
+            sql += " AND EXTRACT(MONTH FROM h.data) = %s"
+            params.append(int(mes))
+
         sql += " ORDER BY h.data DESC, h.id DESC"
-    
+
         if modo == 'todos':
-            sql += " LIMIT 1000"  # proteção
+            sql += " LIMIT 1000"
         elif modo == 'recentes':
             sql += " LIMIT 100"
-    
+
         cur.execute(sql, tuple(params))
         horas = cur.fetchall()
-    
-        # HORAS POR COLABORADOR
+
+        # HORAS POR COLABORADOR no exercício e vínculo selecionados
         cur.execute("""
-            SELECT 
-                c.nome as colaborador,
-                SUM(h.duracao_minutos) as minutos
+            SELECT c.nome as colaborador, SUM(h.duracao_minutos) as minutos
             FROM horas h
             JOIN colaboradores c ON c.id = h.colaborador_id
-            WHERE h.os_codigo = %s
+            WHERE h.os_paint_id = %s
+              AND EXTRACT(YEAR FROM h.data) = %s
             GROUP BY c.nome
             ORDER BY minutos DESC
-        """, (os['codigo'],))
-        
+        """, (os_paint_id, ano))
+
         horas_colab = cur.fetchall()
         total_min = sum([hc['minutos'] or 0 for hc in horas_colab])
+
+        cur.execute("SELECT DISTINCT ano FROM os_paint WHERE os_id=%s ORDER BY ano DESC", (id,))
+        anos_vinculados = [r['ano'] for r in cur.fetchall()]
+        if ano not in anos_vinculados:
+            anos_vinculados.append(ano)
+        anos_vinculados.sort(reverse=True)
     
         cur.execute("""
             SELECT status,
@@ -2915,15 +2857,22 @@ def os_view(id):
     </style>
 
     <div class="titulo">
-        📄 Ordem de Serviço nº {os['codigo']}
+        📄 Ordem de Serviço nº {os['codigo']} — PAINT {ano}
+    </div>
+    <div class="filtros">
+        <strong>Exercício:</strong>
+    """
+    for a in anos_vinculados:
+        html += f"<a class='btn' {active(a==ano)} href='/os/view/{os['id']}?ano={a}&modo=recentes'>{a}</a>"
+    html += f"""
     </div>
 
     <div class="card">
-        <div class="titulo">🕒 Histórico de Lançamentos</div>
+        <div class="titulo">🕒 Histórico de Lançamentos — {ano}</div>
 
         <div class="filtros">
-            <a class="btn" {active(modo=='recentes')} href="/os/view/{os['id']}?modo=recentes">Recentes</a>
-            <a class="btn" {active(modo=='todos')} href="/os/view/{os['id']}?modo=todos">Todos</a>
+            <a class="btn" {active(modo=='recentes')} href="/os/view/{os['id']}?ano={ano}&modo=recentes">Recentes</a>
+            <a class="btn" {active(modo=='todos')} href="/os/view/{os['id']}?ano={ano}&modo=todos">Todos</a>
     """
 
     meses = [
@@ -2935,7 +2884,7 @@ def os_view(id):
     for m, nome in meses:
         html += f"""
         <a class="btn" {active(modo=='mes' and mes==m)}
-           href="/os/view/{os['id']}?modo=mes&mes={m}">
+           href="/os/view/{os['id']}?ano={ano}&modo=mes&mes={m}">
            {nome}
         </a>
         """
@@ -3108,17 +3057,20 @@ def os_edit(id):
     cur.execute('SELECT nome FROM colaboradores ORDER BY nome')
     colabs = [r['nome'] for r in cur.fetchall()]
 
-    cur.execute('SELECT item_paint FROM projeto_paint ORDER BY item_paint')
-    items = [r['item_paint'] for r in cur.fetchall()]
+    ano = ano_atual()
+    vinculo_atual = obter_vinculo_os_paint(cur, id, ano)
+    projeto_atual_id = vinculo_atual['projeto_paint_id'] if vinculo_atual else None
+
+    cur.execute('SELECT id, item_paint FROM projeto_paint WHERE ano=%s ORDER BY item_paint', (ano,))
+    items = cur.fetchall()
 
     cur.execute("""
-        SELECT
-            atividade,
-            SUM(duracao_minutos) AS minutos
-        FROM horas
-        WHERE os_codigo = %s
+        SELECT atividade, SUM(duracao_minutos) AS minutos
+        FROM horas h
+        WHERE h.os_paint_id = %s
+          AND EXTRACT(YEAR FROM h.data) = %s
         GROUP BY atividade
-    """, (os["codigo"],))
+    """, (vinculo_atual['os_paint_id'] if vinculo_atual else None, ano))
 
     horas_map = {r["atividade"]: r["minutos"] or 0 for r in cur.fetchall()}
     
@@ -3144,7 +3096,8 @@ def os_edit(id):
 
     if request.method == 'POST':
         codigo_novo = request.form.get('codigo')
-        item = request.form.get('item_paint')
+        projeto_id_raw = request.form.get('projeto_paint_id')
+        arquivada = request.form.get('arquivada') == 'SIM'
         resumo = request.form.get('resumo') or ""
         unidade = ", ".join(request.form.getlist("unidade"))
         supervisao = ", ".join(request.form.getlist('supervisao'))
@@ -3173,6 +3126,16 @@ def os_edit(id):
         rf_dt_envio_ua  = request.form.get("rf_dt_envio_ua") or None
 
         try:
+            projeto_id = int(projeto_id_raw)
+            cur.execute("SELECT item_paint FROM projeto_paint WHERE id=%s AND ano=%s", (projeto_id, ano))
+            projeto_selecionado = cur.fetchone()
+            if not projeto_selecionado:
+                raise ValueError(f"Selecione um item do PAINT {ano}.")
+            item = projeto_selecionado["item_paint"]
+
+            # A associação é anual; a anterior permanece intacta.
+            salvar_vinculo_os_paint(cur, id, projeto_id, ano)
+
             # ---- atualiza OS ----
             cur.execute("""
                 UPDATE os SET 
@@ -3184,7 +3147,8 @@ def os_edit(id):
                     keys=%s, uo=%s,
                     plan0100=%s, exec0100=%s, rp0100=%s, rf0100=%s,
                     rp_dt_envio_ua=%s,
-                    rf_dt_envio_sup=%s, rf_dt_envio_ua=%s, monit=%s
+                    rf_dt_envio_sup=%s, rf_dt_envio_ua=%s, monit=%s,
+                    arquivada=%s
             
                 WHERE id=%s
             """, (
@@ -3197,7 +3161,7 @@ def os_edit(id):
                 plan0100, exec0100, rp0100, rf0100,
                 rp_dt_envio_ua,
                 rf_dt_envio_sup, rf_dt_envio_ua,
-                monit,
+                monit, arquivada,
                 id
             ))
 
@@ -3308,13 +3272,14 @@ def os_edit(id):
     <div class="grid">
         <div>Código:<br><input name='codigo' value='{os['codigo']}'></div>
     
-        <div>Item PAINT:<br>
-            <select name='item_paint'>
+        <div>Item PAINT ({ano}):<br>
+            <select name='projeto_paint_id' required>
+                <option value=''>Selecione o item do PAINT {ano}</option>
     """
     
     for it in items:
-        sel = "selected" if it == os['item_paint'] else ""
-        html += f"<option value='{it}' {sel}>{it}</option>"
+        sel = "selected" if it['id'] == projeto_atual_id else ""
+        html += f"<option value='{it['id']}' {sel}>{it['item_paint']}</option>"
     
     html += f"""
             </select>
@@ -3328,6 +3293,12 @@ def os_edit(id):
             <select name='status'>
                 <option {'selected' if os['status']=='Andamento' else ''}>Andamento</option>
                 <option {'selected' if os['status']=='Concluido' else ''}>Concluido</option>
+            </select>
+        </div>
+        <div>Arquivar O.S.?<br>
+            <select name='arquivada'>
+                <option value='NÃO' {'selected' if not os.get('arquivada') else ''}>NÃO</option>
+                <option value='SIM' {'selected' if os.get('arquivada') else ''}>SIM</option>
             </select>
         </div>
     
@@ -3546,154 +3517,95 @@ def os_edit(id):
                                   user=session['user'], perfil=session['perfil'])
 
 # -------------------------
-# Importar OS por colar texto
+# Importar OS por colar texto (associa ao PAINT do exercício corrente)
 # -------------------------
 @app.route('/os/import', methods=['GET', 'POST'])
 def os_import():
     if 'user' not in session:
         return redirect('/')
     if session['perfil'] != 'admin':
-        return "Acesso negado"
+        return 'Acesso negado'
 
-    msg = ""
-
-    def conv_bool(v):
-        return 1 if v.strip().upper() == "TRUE" else 0
-
-    def conv_data(v):
-        v = v.strip()
-        if not v:
-            return None
-        try:
-            return datetime.strptime(v, "%d/%m/%Y").date()
-        except:
-            return None
-
+    ano = ano_atual()
+    msg = ''
     if request.method == 'POST':
-        texto = request.form.get("texto", "").strip()
+        texto = request.form.get('texto', '').strip()
+        con = get_db()
+        cur = con.cursor()
+        inseridos = ignorados = 0
 
-        if texto:
-            linhas = texto.splitlines()
-            con = get_db()
-            cur = con.cursor()
-        
-            inseridos = 0
-            ignorados = 0
-        
-            for i, linha in enumerate(linhas):
-                linha = linha.strip()
-        
-                if not linha:
-                    continue
-        
-                # ignora cabeçalho
-                if i == 0 and linha.lower().startswith("os"):
-                    continue
-        
-                partes = linha.split("\t")
-        
-                if len(partes) < 10:
+        def conv_bool(v):
+            return 1 if (v or '').strip().upper() in ('TRUE', 'SIM', '1', 'X') else 0
+        def conv_data(v):
+            v = (v or '').strip()
+            if not v: return None
+            for f in ('%d/%m/%Y', '%Y-%m-%d'):
+                try: return datetime.strptime(v, f).date()
+                except ValueError: pass
+            return None
+
+        for i, linha in enumerate(texto.splitlines()):
+            if not linha.strip(): continue
+            if i == 0 and linha.lower().startswith('os'): continue
+            partes = linha.split('\t')
+            if len(partes) < 2:
+                ignorados += 1
+                continue
+            codigo = partes[0].strip()
+            item_paint = partes[1].strip()
+            resumo = partes[2].strip() if len(partes)>2 else ''
+            unidade = partes[3].strip() if len(partes)>3 else ''
+            dt_inicio = conv_data(partes[4]) if len(partes)>4 else None
+            dt_fim = conv_data(partes[5]) if len(partes)>5 else None
+            supervisao = partes[6].strip() if len(partes)>6 else ''
+            coordenacao = partes[7].strip() if len(partes)>7 else ''
+            equipe = partes[8].strip() if len(partes)>8 else ''
+            plan = conv_bool(partes[9]) if len(partes)>9 else 0
+            exec_ = conv_bool(partes[10]) if len(partes)>10 else 0
+            rp = conv_bool(partes[11]) if len(partes)>11 else 0
+            rf = conv_bool(partes[12]) if len(partes)>12 else 0
+            status = partes[13].strip() if len(partes)>13 else None
+            dt_conclusao = conv_data(partes[14]) if len(partes)>14 else None
+            observacao = partes[15].strip() if len(partes)>15 else None
+            cur.execute("SAVEPOINT os_import_linha")
+            try:
+                cur.execute("SELECT id FROM projeto_paint WHERE ano=%s AND item_paint=%s", (ano, item_paint))
+                projeto = cur.fetchone()
+                if not projeto:
+                    cur.execute("ROLLBACK TO SAVEPOINT os_import_linha")
+                    cur.execute("RELEASE SAVEPOINT os_import_linha")
                     ignorados += 1
                     continue
-        
-                codigo       = partes[0].strip()
-                item_paint   = partes[1].strip()
-                resumo       = partes[2].strip()
-                unidade      = partes[3].strip()
-                dt_inicio    = conv_data(partes[4])
-                dt_fim_prev  = conv_data(partes[5])
-                supervisao   = partes[6].strip()
-                coordenacao  = partes[7].strip()
-                equipe       = partes[8].strip()
-        
-                plan  = conv_bool(partes[9])  if len(partes) > 9  else 0
-                exec_ = conv_bool(partes[10]) if len(partes) > 10 else 0
-                rp    = conv_bool(partes[11]) if len(partes) > 11 else 0
-                rf    = conv_bool(partes[12]) if len(partes) > 12 else 0
-        
-                status        = partes[13].strip() if len(partes) > 13 else None
-                dt_conclusao  = conv_data(partes[14]) if len(partes) > 14 else None
-                observacao    = partes[15].strip() if len(partes) > 15 else None
-        
-                if not codigo or not item_paint:
-                    ignorados += 1
-                    continue
-        
-                try:
-                    cur.execute("""
-                        INSERT INTO os (
-                            codigo,
-                            item_paint,
-                            resumo,
-                            unidade,
-                            dt_inicio,
-                            dt_previsao_fim,
-                            supervisao,
-                            coordenacao,
-                            equipe,
-                            observacao,
-                            plan,
-                            exec,
-                            rp,
-                            rf,
-                            status,
-                            dt_conclusao
-                        )
-                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                    """, (
-                        codigo,
-                        item_paint,
-                        resumo,
-                        unidade,
-                        dt_inicio,
-                        dt_fim_prev,
-                        supervisao,
-                        coordenacao,
-                        equipe,
-                        observacao,
-                        plan,
-                        exec_,
-                        rp,
-                        rf,
-                        status,
-                        dt_conclusao
-                    ))
-                    inseridos += 1
-        
-                except IntegrityError:
-                    con.rollback()
-                    ignorados += 1
-        
-            # 🔹 AGORA FORA DO FOR
-            con.commit()
-            con.close()
-        
-            msg = f"✅ {inseridos} O.S inseridas | ⚠️ {ignorados} ignoradas"
+                cur.execute("""
+                    INSERT INTO os
+                        (codigo,item_paint,resumo,unidade,dt_inicio,dt_previsao_fim,
+                         supervisao,coordenacao,equipe,observacao,plan,exec,rp,rf,
+                         status,dt_conclusao,arquivada)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,FALSE)
+                    RETURNING id
+                """, (codigo,item_paint,resumo,unidade,dt_inicio,dt_fim,
+                      supervisao,coordenacao,equipe,observacao,plan,exec_,rp,rf,
+                      status,dt_conclusao))
+                os_id = cur.fetchone()['id']
+                salvar_vinculo_os_paint(cur, os_id, projeto['id'], ano)
+                cur.execute("RELEASE SAVEPOINT os_import_linha")
+                inseridos += 1
+            except Exception:
+                cur.execute("ROLLBACK TO SAVEPOINT os_import_linha")
+                cur.execute("RELEASE SAVEPOINT os_import_linha")
+                ignorados += 1
+        con.commit()
+        con.close()
+        msg = f"Importadas: {inseridos} | Ignoradas: {ignorados}. O item PAINT deve existir no exercício {ano}."
 
-    return render_template_string(
-        BASE.replace(
-            "{% block content %}{% endblock %}",
-            f"""
-            <h3>Importar O.S (Copiar e colar do Google Sheets)</h3>
-
-            <form method="post">
-                <textarea name="texto" rows="18" style="width:100%;"></textarea><br><br>
-                <button class="btn btn-primary">Importar</button>
-            </form>
-
-            <p><b>{msg}</b></p>
-
-            <p>Formato esperado (TAB):</p>
-            <pre style="background:#eef; padding:10px;">
-OS | ITEM PAINT | ID | UNIDADE | COORDENAÇÃO | EQUIPE | OBS | PLAN | EXEC | RP | RF | STATUS | DT_CONCLUSÃO
-            </pre>
-
-            <a class="btn" href="/os">Voltar</a>
-            """
-        ),
-        user=session['user'],
-        perfil=session['perfil']
-    )
+    html = f"""
+      <h3>Importar O.S. — PAINT {ano}</h3>
+      <p>Formato TAB: Código | Item PAINT | Resumo | Unidade | Início | Previsão fim | Supervisão | Coordenação | Equipe | PLAN | EXEC | RP | RF | Status | Conclusão | Observação</p>
+      <form method='post'><textarea name='texto' rows='18' style='width:100%;'></textarea><br><button class='btn'>Importar</button></form>
+      <p><b>{msg}</b></p><a class='btn' href='/os'>Voltar</a>
+    """
+    return render_template_string(BASE.replace('{% block content %}{% endblock %}', html),
+                                  user=session['user'], perfil=session['perfil'])
 
 # -------------------------
 # Lançar horas (colaborador)
@@ -3707,19 +3619,18 @@ def lancar():
 
     con = get_db()
     cur = con.cursor()
+    ano = ano_atual()
 
-    # -------------------------
-    # CARREGAR OS
-    # -------------------------
+    # Somente O.S. com vínculo no PAINT do exercício corrente e não arquivadas.
     cur.execute("""
-        SELECT
-            codigo,
-            item_paint,
-            resumo
-        FROM os
-        WHERE codigo <> '0.0/2026'
-        ORDER BY codigo
-    """)
+        SELECT o.codigo, p.item_paint, o.resumo, op.id AS os_paint_id
+        FROM os o
+        JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        WHERE o.codigo <> %s
+          AND COALESCE(o.arquivada,FALSE)=FALSE
+        ORDER BY o.codigo
+    """, (ano, f'0.0/{ano}'))
     oss = cur.fetchall()
     os_pre = request.args.get("os")
 
@@ -3746,8 +3657,14 @@ def lancar():
     # -------------------------
     if request.method == 'POST':
     
-        item = request.form.get('item')
         os_codigo = request.form.get('os')
+        os_selecionada = next((o for o in oss if o['codigo'] == os_codigo), None)
+        if not os_selecionada:
+            con.close()
+            return f"O.S. não está vinculada ao PAINT {ano} ou está arquivada.", 400
+        item = os_selecionada['item_paint']
+        os_paint_id = os_selecionada['os_paint_id']
+        codigo_base = (os_codigo or '').split('/')[0]
         atividade = request.form.get('atividade')
         observacoes = request.form.get('observacoes')
         coparticipantes = request.form.getlist("coparticipantes[]")
@@ -3762,10 +3679,10 @@ def lancar():
             return "Nenhum lançamento informado"
     
         # lista de colaboradores que receberão o lançamento
-        if os_codigo in ("1.14/2026", "1.16/2026"):
+        if codigo_base in ("1.14", "1.16"):
             responsaveis_ids = request.form.getlist("responsaveis2[]")
             destinatarios = [session["user_id"]] + [int(c) for c in responsaveis_ids]
-        elif os_codigo == "1.15/2026":
+        elif codigo_base == "1.15":
             responsaveis_ids = request.form.getlist("responsaveis[]")
             destinatarios = [session["user_id"]] + [int(c) for c in responsaveis_ids]
         else:
@@ -3783,9 +3700,9 @@ def lancar():
             minutos = h * 60 + m
         
             dt = datetime.strptime(data, "%Y-%m-%d")
-            if dt.year != 2026:
+            if dt.year != ano:
                 con.close()
-                return "Só é permitido lançar horas em 2026"
+                return f"Só é permitido lançar horas em {ano}."
         
             duracao_fmt = f"{minutos//60:02d}:{minutos%60:02d}"
         
@@ -3801,16 +3718,17 @@ def lancar():
             
                 cur.execute("""
                     INSERT INTO horas
-                    (colaborador_id, data, item_paint, os_codigo,
+                    (colaborador_id, data, item_paint, os_codigo, os_paint_id,
                      atividade, hora_inicio, hora_fim,
                      duracao, duracao_minutos, observacoes)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     RETURNING id
                 """, (
                     colab_id,
                     data,
                     item,
                     os_codigo,
+                    os_paint_id,
                     atividade,
                     None,
                     None,
@@ -3829,7 +3747,7 @@ def lancar():
             # -------------------------
             # OS 1.15 – Atendimento
             # -------------------------
-            if os_codigo == "1.15/2026":
+            if codigo_base == "1.15":
     
                 responsaveis_ids = request.form.getlist("responsaveis[]")
                 os_resumo = next((o["resumo"] for o in oss if o["codigo"] == os_codigo), None)
@@ -3867,9 +3785,9 @@ def lancar():
             # -------------------------
             # OS 1.14 / 1.16 – Consultoria
             # -------------------------
-            elif os_codigo in ("1.14/2026", "1.16/2026"):
+            elif codigo_base in ("1.14", "1.16"):
     
-                tipo = "consultoria" if os_codigo == "1.14/2026" else "treinamento"
+                tipo = "consultoria" if codigo_base == "1.14" else "treinamento"
                 responsaveis = request.form.getlist("responsaveis2[]")
                 os_resumo = next((o["resumo"] for o in oss if o["codigo"] == os_codigo), None)
     
@@ -3905,7 +3823,7 @@ def lancar():
     # -------------------------
     # HTML
     # -------------------------
-    data_padrao = date.today().isoformat()
+    data_padrao = data_atual_iso()
     con.close()
 
     form_html = """
@@ -3982,9 +3900,9 @@ def lancar():
     <div id="registros">
         <div class="registro">
             <input type="date" name="data[]" value="{{ data_padrao }}"
-                   min="2026-01-01" max="2026-12-31" required>
+                   min="{{ ano_atual }}-01-01" max="{{ ano_atual }}-12-31" required>
 
-            <input type="text" name="duracao[]" placeholder="HH:MM" required pattern="^\d{1,4}:\d{2}$">
+            <input type="text" name="duracao[]" placeholder="HH:MM" required pattern="^\\d{1,4}:\\d{2}$">
 
             <button type="button" onclick="remover(this)">❌</button>
         </div>
@@ -4127,22 +4045,22 @@ document.addEventListener("DOMContentLoaded", function () {
         itemInput.value = selected ? selected.dataset.item : "";
 
         // requisições
-        if (codigoOS === "1.4/2026" ||
-            codigoOS === "1.6/2026") {
+        const codigoBase = codigoOS.split("/")[0];
+        if (codigoBase === "1.4" || codigoBase === "1.6") {
             boxReq.style.display = "block";
         } else {
             boxReq.style.display = "none";
         }
 
         // OS específicas
-        boxAtendimento.style.display = (codigoOS === "1.15/2026") ? "block" : "none";
+        boxAtendimento.style.display = (codigoBase === "1.15") ? "block" : "none";
         boxConsultoria.style.display =
-            (codigoOS === "1.14/2026" || codigoOS === "1.16/2026") ? "block" : "none";
+            (codigoBase === "1.14" || codigoBase === "1.16") ? "block" : "none";
             
         // ✅ NOVO: esconder coparticipantes
         const boxCop = document.getElementById("box_coparticipantes");
     
-        if (["1.14/2026", "1.15/2026", "1.16/2026"].includes(codigoOS)) {
+        if (["1.14", "1.15", "1.16"].includes(codigoBase)) {
             boxCop.style.display = "none";
         } else {
             boxCop.style.display = "block";
@@ -4176,7 +4094,7 @@ function remover(btn) {
 <script>
 document.addEventListener("input", function(e){
     if(e.target.name === "duracao[]"){
-        let v = e.target.value.replace(/\D/g, "")
+        let v = e.target.value.replace(/\\D/g, "")
 
         if(v.length >= 3){
             e.target.value = v.slice(0, v.length-2) + ":" + v.slice(-2)
@@ -4206,275 +4124,115 @@ document.addEventListener("DOMContentLoaded", function () {
         os_pre=os_pre,   # <-- aqui
         colaboradores=colaboradores,
         data_padrao=data_padrao,
+        ano_atual=ano,
         user=session['user'],
         perfil=session['perfil']
     )
 
 # -------------------------
-# Relatórios
+# Relatórios de horas (ano selecionado; padrão = exercício corrente)
 # -------------------------
 @app.route('/relatorios')
 def relatorios():
     if 'user' not in session:
         return redirect('/')
 
+    ano = int(request.args.get('ano') or ano_atual())
     con = get_db()
     cur = con.cursor()
-
     perfil = session['perfil']
     user_id = session['user_id']
 
-    # ------------------------------------------------------------------
-    # 1) Total de horas por colaborador → SOMENTE ADMIN VÊ
-    # ------------------------------------------------------------------
     por_colab = []
-    if perfil == "admin":
+    if perfil == 'admin':
         cur.execute("""
-            SELECT c.nome,
-                   SUM(
-                        (SPLIT_PART(h.duracao, ':', 1)::int * 60) +
-                         SPLIT_PART(h.duracao, ':', 2)::int
-                   ) AS minutos
+            SELECT c.nome, SUM(COALESCE(h.duracao_minutos,0)) AS minutos
             FROM horas h
-            JOIN colaboradores c ON h.colaborador_id = c.id
-            GROUP BY c.nome
-        """)
-        por_colab = cur.fetchall()
+            JOIN colaboradores c ON c.id=h.colaborador_id
+            WHERE EXTRACT(YEAR FROM h.data)=%s
+            GROUP BY c.nome ORDER BY c.nome
+        """, (ano,))
+        por_colab=cur.fetchall()
 
-    # ------------------------------------------------------------------
-    # 2) Total por item_paint → TODOS VEEM
-    # ------------------------------------------------------------------
     cur.execute("""
-        SELECT item_paint,
-               SUM(
-                   (SPLIT_PART(duracao, ':', 1)::int * 60) +
-                    SPLIT_PART(duracao, ':', 2)::int
-               ) AS minutos
-        FROM horas
-        GROUP BY item_paint
-    """)
-    por_paint = cur.fetchall()
-
-    # ------------------------------------------------------------------
-    # 3) Minhas marcações com paginação
-    # ------------------------------------------------------------------
-
-    # ---- Tratamento de limite ----
-    limit_param = request.args.get("limit", "100")
-
-    if limit_param == "all":
-        limite = None
-    else:
-        try:
-            limite = int(limit_param)
-        except:
-            limite = 100
-
-    mes_filtro = request.args.get("mes", "")
-
-    sql = """
-        SELECT
-            h.*,
-            p.item_paint as item,
-            o.resumo AS os_resumo
+        SELECT COALESCE(p.item_paint,h.item_paint) AS item_paint,
+               SUM(COALESCE(h.duracao_minutos,0)) AS minutos
         FROM horas h
-        LEFT JOIN projeto_paint p ON p.item_paint = h.item_paint
-        LEFT JOIN os o ON o.codigo = h.os_codigo
-        WHERE h.colaborador_id = %s
+        LEFT JOIN os_paint op ON op.id=h.os_paint_id
+        LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        WHERE EXTRACT(YEAR FROM h.data)=%s
+        GROUP BY COALESCE(p.item_paint,h.item_paint)
+        ORDER BY COALESCE(p.item_paint,h.item_paint)
+    """, (ano,))
+    por_paint=cur.fetchall()
+
+    limit_param=request.args.get('limit','100')
+    try: limite=None if limit_param=='all' else max(1,min(int(limit_param),5000))
+    except: limite=100
+    mes_filtro=request.args.get('mes','')
+
+    sql="""
+        SELECT h.*, COALESCE(p.item_paint,h.item_paint) AS item,
+               o.resumo AS os_resumo
+        FROM horas h
+        LEFT JOIN os_paint op ON op.id=h.os_paint_id
+        LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        LEFT JOIN os o ON o.codigo=h.os_codigo
+        WHERE h.colaborador_id=%s
+          AND EXTRACT(YEAR FROM h.data)=%s
     """
-
-    params = [user_id]
-
-    # filtro por mês escolhido
+    params=[user_id,ano]
     if mes_filtro:
-        sql += " AND EXTRACT(MONTH FROM h.data) = %s "
-        params.append(mes_filtro)
-
-    sql += " ORDER BY h.data DESC "
-
-    # aplica LIMIT só se limite não for None
-    if limite:
-        sql += " LIMIT %s "
+        sql += " AND EXTRACT(MONTH FROM h.data)=%s"
+        params.append(int(mes_filtro))
+    sql += " ORDER BY h.data DESC, h.id DESC"
+    if limite is not None:
+        sql += " LIMIT %s"
         params.append(limite)
+    cur.execute(sql,tuple(params))
+    minhas=cur.fetchall()
 
-    cur.execute(sql, tuple(params))
-    minhas = cur.fetchall()
-
+    cur.execute("SELECT DISTINCT EXTRACT(YEAR FROM data)::int AS ano FROM horas ORDER BY ano DESC")
+    anos=[r['ano'] for r in cur.fetchall()]
+    if ano not in anos: anos.append(ano)
+    anos.sort(reverse=True)
     con.close()
 
-    # ------------------------- HTML -------------------------
-    html = "<h3>Relatórios</h3>"
+    html=f"<h3>Relatórios de Horas — {ano}</h3>"
+    html += "<form method='get' style='max-width:260px'><label>Exercício:</label><select name='ano' onchange='this.form.submit()'>"
+    for a in anos: html += f"<option value='{a}' {'selected' if a==ano else ''}>{a}</option>"
+    html += "</select></form>"
 
-    # ==================================================================
-    # TOTAL POR COLABORADOR
-    # ==================================================================
-    if perfil == "admin":
-        html += "<h4>Total de horas por colaborador</h4>"
-        html += "<table><tr><th>Colaborador</th><th>Total (HH:MM)</th></tr>"
+    if perfil=='admin':
+        html += "<h4>Total de horas por colaborador</h4><table><tr><th>Colaborador</th><th>Total (HH:MM)</th></tr>"
         for r in por_colab:
-            minutos = r['minutos'] or 0
-            hh = minutos // 60
-            mm = minutos % 60
-            html += f"<tr><td>{r['nome']}</td><td>{hh:02d}:{mm:02d}</td></tr>"
+            m=int(r['minutos'] or 0); html += f"<tr><td>{r['nome']}</td><td>{m//60:02d}:{m%60:02d}</td></tr>"
         html += "</table><br>"
 
-    # ==================================================================
-    # TOTAL POR ITEM PAINT
-    # ==================================================================
-    html += "<h4>Total de horas por Item PAINT</h4>"
-    html += "<table><tr><th>Item</th><th>Total (HH:MM)</th></tr>"
+    html += f"<h4>Total de horas por Item PAINT — {ano}</h4><table><tr><th>Item</th><th>Total (HH:MM)</th></tr>"
     for r in por_paint:
-        minutos = r['minutos'] or 0
-        hh = minutos // 60
-        mm = minutos % 60
-        html += f"<tr><td>{r['item_paint']}</td><td>{hh:02d}:{mm:02d}</td></tr>"
-    html += "</table><br>"
+        m=int(r['minutos'] or 0); html += f"<tr><td>{r['item_paint'] or '-'}</td><td>{m//60:02d}:{m%60:02d}</td></tr>"
+    html += "</table><br><h4>Minhas marcações</h4>"
 
-    # ==================================================================
-    # MINHAS MARCAÇÕES
-    # ==================================================================
-    html += "<h4>Minhas marcações</h4>"
-
-    # ---------------- PAGINAÇÃO ----------------
-    html += f"""
-        <div style='margin:10px 0;'>
-            Mostrar:
-            <a href='/relatorios?limit=50'>50</a> |
-            <a href='/relatorios?limit=100'>100</a> |
-            <a href='/relatorios?limit=200'>200</a> |
-            <a href='/relatorios?limit=500'>500</a> |
-            <a href='/relatorios?limit=1000'>1000</a> |
-            <a href='/relatorios?limit=all'>Todos</a>
-        </div>
-    """
-
-    # ---------------- BOTÕES POR MÊS ----------------
-    html += """
-        <div style='margin-bottom:10px;'>
-            <strong>Filtrar por mês:</strong><br>
-    """
-
-    meses = {
-        "01": "Janeiro", "02": "Fevereiro", "03": "Março", "04": "Abril",
-        "05": "Maio", "06": "Junho", "07": "Julho", "08": "Agosto",
-        "09": "Setembro", "10": "Outubro", "11": "Novembro", "12": "Dezembro"
-    }
-
-    for num, nome in meses.items():
-        html += f"<a class='btn' style='margin:3px;' href='/relatorios?mes={num}&limit={limit_param}'>{nome}</a>"
-
-    html += """
-        <a class='btn' style='margin:3px; background:#444;' href='/relatorios'>Limpar</a>
-        </div>
-    """
-
-    # ---------------- FILTRO GERAL ----------------
-    html += """
-        <input type='text' id='filtroGeral' placeholder='Pesquisar em qualquer campo...'
-               style='width:100%; padding:6px; margin-bottom:10px;'>
-    """
-
-    # ---------------- TABELA ----------------
-    html += """
-    <table id='tabelaMarcacoes'>
-        <tr>
-            <th>Data</th>
-            <th>Item</th>
-            <th>OS</th>
-            <th>Atividade</th>
-            <th>Observação</th>
-            <th>Duração</th>
-            <th>Ações</th>
-        </tr>
-    """
-    
+    html += f"<div style='margin:10px 0'>Mostrar: <a href='/relatorios?ano={ano}&limit=50'>50</a> | <a href='/relatorios?ano={ano}&limit=100'>100</a> | <a href='/relatorios?ano={ano}&limit=500'>500</a> | <a href='/relatorios?ano={ano}&limit=all'>Todos</a></div>"
+    meses={"01":"Janeiro","02":"Fevereiro","03":"Março","04":"Abril","05":"Maio","06":"Junho","07":"Julho","08":"Agosto","09":"Setembro","10":"Outubro","11":"Novembro","12":"Dezembro"}
+    html += "<div style='margin-bottom:10px'><strong>Filtrar por mês:</strong><br>"
+    for n,nome in meses.items(): html += f"<a class='btn' style='margin:3px' href='/relatorios?ano={ano}&mes={n}&limit={limit_param}'>{nome}</a>"
+    html += f"<a class='btn' style='margin:3px;background:#444' href='/relatorios?ano={ano}'>Limpar</a></div>"
+    html += "<input type='text' id='filtroGeral' placeholder='Pesquisar...' style='width:100%;padding:6px;margin-bottom:10px'>"
+    html += "<table id='tabelaMarcacoes'><tr><th>Data</th><th>Item</th><th>OS</th><th>Atividade</th><th>Observação</th><th>Duração</th><th>Ações</th></tr>"
     for r in minhas:
-        os_visual = r['os_codigo'] or ''
-        if r['os_resumo']:
-            os_visual += f" - {r['os_resumo']}"
-        obs = (r["observacoes"] or "").strip()
-        if len(obs) > 90:
-            obs = obs[:90] + "..."
-
-        html += f"""
-            <tr>
-                <td>{fmt(r['data'])}</td>
-                <td>{r['item_paint']}</td>
-                <td>{os_visual}</td>
-                <td>{r['atividade']}</td>
-                <td title="{r['observacoes'] or ''}">{obs}</td>
-                <td>{r['duracao']}</td>
-                <td style="white-space: nowrap;">
-                <a class='btn' href='/editar/{r["id"]}'>Editar</a>
-                <a class='btn' style='background:#c0392b; margin-left:5px;'
-                   href='/excluir_hora/{r["id"]}'
-                   onclick="return confirm('Confirma a exclusão deste lançamento?')">
-                   Excluir
-                </a>
-                </td>
-
-            </tr>
-        """
-
+        os_visual=r['os_codigo'] or ''
+        if r['os_resumo']: os_visual += ' - '+r['os_resumo']
+        obs=(r['observacoes'] or '').strip(); short=obs if len(obs)<=90 else obs[:90]+'...'
+        html += f"<tr><td>{fmt(r['data'])}</td><td>{r['item'] or '-'}</td><td>{os_visual}</td><td>{r['atividade'] or ''}</td><td title='{obs}'>{short}</td><td>{r['duracao'] or ''}</td><td style='white-space:nowrap'><a class='btn' href='/editar/{r['id']}'>Editar</a> <a class='btn' style='background:#c0392b' href='/excluir_hora/{r['id']}' onclick=\"return confirm('Confirma a exclusão?')\">Excluir</a></td></tr>"
     html += "</table>"
-
-    if perfil == "admin":
-        html += f"""
-            <div style="margin-top:15px;">
-            
-            <select id="mes_export" style="padding:6px;">
-                <option value="">Selecione o mês...</option>
-        """
-    
-        for num, nome in meses.items():
-            selected = "selected" if num == mes_filtro else ""
-            html += f"<option value='{num}' {selected}>{nome}</option>"
-    
-        html += """
-            </select>
-    
-            <button class="btn" onclick="exportarMes()" style="margin-left:10px;">
-                Exportar mês
-            </button>
-    
-            <a class="btn" style="margin-left:10px" href="/export_preventivas">
-                Exportar Preventivas
-            </a>
-        </div>
-        """
-
-    # ---------------- SCRIPTS ----------------
-    html += """
-    <script>
-    // FILTRO GERAL
-    document.getElementById("filtroGeral").addEventListener("keyup", function() {
-        let filtro = this.value.toLowerCase();
-        let linhas = document.querySelectorAll("#tabelaMarcacoes tr");
-
-        linhas.forEach((tr, i) => {
-            if (i === 0) return; // pula cabeçalho
-            tr.style.display = tr.innerText.toLowerCase().includes(filtro) ? "" : "none";
-        });
-    });
-
-function exportarMes() {
-    const mes = document.getElementById("mes_export").value;
-
-    if (!mes) {
-        alert("Selecione um mês para exportar.");
-        return;
-    }
-
-    window.location.href = "/export?mes=" + mes;
-}
-    </script>
-    """
-
-    return render_template_string(
-        BASE.replace("{% block content %}{% endblock %}", html),
-        user=session['user'],
-        perfil=session['perfil']
-    )
+    if perfil=='admin':
+        html += f"<div style='margin-top:15px'><select id='mes_export'><option value=''>Selecione o mês...</option>"
+        for n,nome in meses.items(): html += f"<option value='{n}'>{nome}</option>"
+        html += f"</select> <button class='btn' onclick='exportarMes()'>Exportar mês</button> <a class='btn' href='/export_preventivas'>Exportar Preventivas</a></div><script>function exportarMes(){{let m=document.getElementById('mes_export').value;if(!m){{alert('Selecione o mês');return;}}window.location.href='/export?ano={ano}&mes='+m;}}</script>"
+    html += "<script>document.getElementById('filtroGeral').addEventListener('input',function(){let f=this.value.toLowerCase();document.querySelectorAll('#tabelaMarcacoes tr').forEach((r,i)=>{if(i)r.style.display=r.innerText.toLowerCase().includes(f)?'':'none';});});</script>"
+    return render_template_string(BASE.replace('{% block content %}{% endblock %}',html),user=session['user'],perfil=session['perfil'])
 
 # -------------------------
 # Editar Registro de Hora
@@ -4486,6 +4244,7 @@ def editar(hid):
 
     from datetime import datetime, date
 
+    ano = ano_atual()
     con = get_db()
     cur = con.cursor()
 
@@ -4494,6 +4253,9 @@ def editar(hid):
     if not base:
         con.close()
         return "Registro não encontrado."
+    if base['data'].year != ano:
+        con.close()
+        return f"Este lançamento pertence a {base['data'].year}. A edição de horas é permitida somente no exercício corrente ({ano})."
 
     # -------------------------
     # Segurança
@@ -4522,6 +4284,7 @@ def editar(hid):
         WHERE h.colaborador_id = %s
           AND h.data = %s
           AND h.os_codigo = %s
+          AND h.os_paint_id IS NOT DISTINCT FROM %s
           AND h.atividade = %s
           AND COALESCE(h.observacoes,'') = COALESCE(%s,'')
         GROUP BY h.id
@@ -4535,6 +4298,7 @@ def editar(hid):
         base["colaborador_id"],
         base["data"],
         base["os_codigo"],
+        base["os_paint_id"],
         base["atividade"],
         base["observacoes"],
         sem_reqs,
@@ -4563,14 +4327,14 @@ def editar(hid):
     # OS
     # -------------------------
     cur.execute("""
-        SELECT
-            codigo,
-            item_paint,
-            resumo
-        FROM os
-        WHERE codigo <> '0.0/2026'
-        ORDER BY codigo
-    """)
+        SELECT o.codigo, p.item_paint, o.resumo, op.id AS os_paint_id
+        FROM os o
+        JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        WHERE o.codigo <> %s
+          AND COALESCE(o.arquivada,FALSE)=FALSE
+        ORDER BY o.codigo
+    """, (ano, f'0.0/{ano}'))
     oss = cur.fetchall()
 
     # -------------------------
@@ -4596,7 +4360,12 @@ def editar(hid):
     if request.method == "POST":
 
         os_codigo = request.form.get("os")
-        item = request.form.get("item")
+        os_selecionada = next((o for o in oss if o['codigo'] == os_codigo), None)
+        if not os_selecionada:
+            con.close()
+            return f"O.S. não está vinculada ao PAINT {ano} ou está arquivada.", 400
+        item = os_selecionada['item_paint']
+        os_paint_id = os_selecionada['os_paint_id']
         atividade = request.form.get("atividade")
         observacoes = request.form.get("observacoes")
     
@@ -4612,9 +4381,9 @@ def editar(hid):
     
         # 🔐 trava ano
         for d in datas:
-            if datetime.strptime(d, "%Y-%m-%d").year != 2026:
+            if datetime.strptime(d, "%Y-%m-%d").year != ano:
                 con.close()
-                return "Só é permitido editar registros de 2026."
+                return f"Só é permitido editar registros de {ano}."
     
         ids_existentes = {r["id"] for r in registros}
         ids_enviados = set()
@@ -4647,6 +4416,7 @@ def editar(hid):
                         duracao=%s,
                         duracao_minutos=%s,
                         os_codigo=%s,
+                        os_paint_id=%s,
                         item_paint=%s,
                         atividade=%s,
                         observacoes=%s
@@ -4656,6 +4426,7 @@ def editar(hid):
                     duracao,
                     minutos,
                     os_codigo,
+                    os_paint_id,
                     item,
                     atividade,
                     observacoes,
@@ -4667,15 +4438,16 @@ def editar(hid):
             else:
                 cur.execute("""
                     INSERT INTO horas
-                    (colaborador_id, data, item_paint, os_codigo, atividade,
+                    (colaborador_id, data, item_paint, os_codigo, os_paint_id, atividade,
                      duracao, duracao_minutos, observacoes)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     RETURNING id
                 """, (
                     base["colaborador_id"],
                     data,
                     item,
                     os_codigo,
+                    os_paint_id,
                     atividade,
                     duracao,
                     minutos,
@@ -4758,7 +4530,7 @@ def editar(hid):
 {% for r in registros %}
 <div class="registro">
     <input type="hidden" name="hora_id[]" value="{{ r.id }}">
-    <input type="date" name="data[]" value="{{ r.data }}">
+    <input type="date" name="data[]" value="{{ r.data }}" min="{{ ano_atual }}-01-01" max="{{ ano_atual }}-12-31">
     <input type="text" name="duracao[]" value="{{ r.duracao }}" placeholder="HH:MM" required>
     <button type="button" onclick="remover(this)">🗑</button>
 </div>
@@ -4887,7 +4659,7 @@ document.querySelectorAll(".req-item input").forEach(chk => {
 
 document.addEventListener("input", function(e){
     if(e.target.name === "duracao[]"){
-        let v = e.target.value.replace(/\D/g, "")
+        let v = e.target.value.replace(/\\D/g, "")
 
         if(v.length >= 3){
             e.target.value = v.slice(0, v.length-2) + ":" + v.slice(-2)
@@ -4906,6 +4678,7 @@ document.addEventListener("input", function(e){
         primeiro=primeiro,
         hid=hid,
         oss=oss,
+        ano_atual=ano,
         user=session["user"],
         perfil=session["perfil"],
         reqs_vinculadas=reqs_vinculadas,
@@ -5005,186 +4778,122 @@ def admin_projetos():
             </span>
             """
             
+    ano = ano_atual()
     conn = get_db()
     cur = conn.cursor()
 
-    # =============================
-    # 1) TOTAL DE REGISTROS
-    # =============================
-    cur.execute("SELECT COUNT(*) AS total FROM projeto_paint")
-    total_paint = cur.fetchone()["total"]
+    cur.execute("SELECT COUNT(*) AS total FROM projeto_paint WHERE ano=%s", (ano,))
+    total_paint = cur.fetchone()["total"] or 0
 
-    cur.execute("SELECT COUNT(*) AS total FROM os")
-    total_os = cur.fetchone()["total"]
+    cur.execute("""
+        SELECT COUNT(*) AS total
+        FROM os o
+        JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        WHERE COALESCE(o.arquivada,FALSE)=FALSE
+    """, (ano,))
+    total_os = cur.fetchone()["total"] or 0
 
-    # =============================
-    # 2) TOTAL HH (soma hh_atual dos projetos)
-    # =============================
-    cur.execute("SELECT SUM(COALESCE(hh_atual,0)) AS total_hh FROM projeto_paint")
+    cur.execute("SELECT SUM(COALESCE(hh_atual,0)) AS total_hh FROM projeto_paint WHERE ano=%s", (ano,))
     total_hh = cur.fetchone()["total_hh"] or 0
 
-    # =============================
-    # 3) HH executadas
-    # =============================
     cur.execute("""
-        SELECT SUM(duracao_minutos) AS minutos
-        FROM horas
-    """)
+        SELECT SUM(COALESCE(h.duracao_minutos,0)) AS minutos
+        FROM horas h
+        JOIN os_paint op ON op.id=h.os_paint_id
+        WHERE op.ano=%s
+    """, (ano,))
     total_exec_min = cur.fetchone()["minutos"] or 0
-
     exec_hh = total_exec_min // 60
     exec_mm = total_exec_min % 60
     total_exec_hhmm = f"{int(exec_hh):02d}:{int(exec_mm):02d}"
-
     total_hh_min = int(total_hh) * 60
     percentual_global = (total_exec_min / total_hh_min * 100.0) if total_hh_min > 0 else 0
     percentual_global_fmt = f"{percentual_global:.2f}%"
 
-    # =============================
-    # 4) LISTAR PROJETOS PAINT
-    # =============================
-    cur.execute("SELECT * FROM projeto_paint ORDER BY item_paint")
+    cur.execute("SELECT * FROM projeto_paint WHERE ano=%s ORDER BY item_paint", (ano,))
     paint_rows = cur.fetchall()
 
-    # ---- horas executadas por item_paint (1 query só) ----
     cur.execute("""
-        SELECT 
-            item_paint,
-            SUM(duracao_minutos) AS minutos
-        FROM horas
-        GROUP BY item_paint
-    """)
+        SELECT op.projeto_paint_id,
+               SUM(COALESCE(h.duracao_minutos,0)) AS minutos
+        FROM os_paint op
+        JOIN horas h ON h.os_paint_id=op.id
+        WHERE op.ano=%s
+        GROUP BY op.projeto_paint_id
+    """, (ano,))
+    horas_por_paint = {r["projeto_paint_id"]: (r["minutos"] or 0) for r in cur.fetchall()}
 
-    horas_por_paint = {
-        row["item_paint"]: row["minutos"] or 0
-        for row in cur.fetchall()
-    }
-
-    # =============================
-    # 5) LISTAR OS
-    # =============================
-    cur.execute("SELECT * FROM os ORDER BY codigo")
+    cur.execute("""
+        SELECT o.*, p.item_paint AS item_paint_exercicio, op.projeto_paint_id
+        FROM os o
+        JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        WHERE COALESCE(o.arquivada,FALSE)=FALSE
+        ORDER BY o.codigo
+    """, (ano,))
     os_rows = cur.fetchall()
 
-    # =============================
-    # HORAS EXECUTADAS POR OS
-    # =============================
     cur.execute("""
-        SELECT
-            os_codigo,
-            SUM(COALESCE(duracao_minutos,0)) AS minutos
-        FROM horas
-        WHERE os_codigo IS NOT NULL
-          AND os_codigo <> ''
-        GROUP BY os_codigo
-    """)
-    
-    horas_por_os = {
-        row["os_codigo"]: row["minutos"] or 0
-        for row in cur.fetchall()
-    }
+        SELECT o.codigo, SUM(COALESCE(h.duracao_minutos,0)) AS minutos
+        FROM horas h
+        JOIN os_paint op ON op.id=h.os_paint_id AND op.ano=%s
+        JOIN os o ON o.id=op.os_id
+        GROUP BY o.codigo
+    """, (ano,))
+    horas_por_os = {r["codigo"]: (r["minutos"] or 0) for r in cur.fetchall()}
 
-    # =============================
-    # MAPA DE OS POR ITEM_PAINT
-    # =============================
     os_por_item = {}
-    
     for osr in os_rows:
-        item = osr["item_paint"]
-    
-        if item not in os_por_item:
-            os_por_item[item] = []
-    
-        codigo = osr["codigo"] or ""
-        unidade = osr["unidade"] or ""
-    
-        texto = codigo
-    
-        if unidade:
-            texto += f" | {unidade}"
-    
-        os_por_item[item].append(texto)
+        pid = osr["projeto_paint_id"]
+        texto = osr["codigo"] or ""
+        if osr["unidade"]:
+            texto += f" | {osr['unidade']}"
+        os_por_item.setdefault(pid, []).append(texto)
 
     paint_data = []
-
     for r in paint_rows:
-        minutos = horas_por_paint.get(r["item_paint"], 0)
-
-        hh = minutos // 60
-        mm = minutos % 60
-        soma = f"{hh:02d}:{mm:02d}"
-
-        percentual_fmt = (
-        f"{((minutos / 60) / r['hh_atual'] * 100):.2f}%"
-        if r["hh_atual"] else "0%"
-        )
-
-        lista_os = os_por_item.get(r["item_paint"], [])
+        minutos = int(horas_por_paint.get(r["id"], 0) or 0)
+        soma = f"{minutos//60:02d}:{minutos%60:02d}"
+        percentual_fmt = f"{((minutos / 60) / r['hh_atual'] * 100):.2f}%" if r["hh_atual"] else "0%"
         paint_data.append({
-        "classificacao": r["classificacao"],
-        "item_paint": r["item_paint"],
-        "os_list": ", ".join(lista_os),
-        "tipo_atividade": r["tipo_atividade"],
-        "objeto": r["objeto"],
-        "objetivo_geral": r["objetivo_geral"],
-        "dt_ini": fmt(r["dt_ini"]),
-        "dt_fim": fmt(r["dt_fim"]),
-        "hh_atual": r["hh_atual"],
-        "hh_exec": soma,
-        "percentual": percentual_fmt,
-        "obs": r["obs"] or ""
+            "classificacao": r["classificacao"],
+            "item_paint": r["item_paint"],
+            "os_list": ", ".join(os_por_item.get(r["id"], [])),
+            "tipo_atividade": r["tipo_atividade"],
+            "objeto": r["objeto"],
+            "objetivo_geral": r["objetivo_geral"],
+            "dt_ini": fmt(r["dt_ini"]),
+            "dt_fim": fmt(r["dt_fim"]),
+            "hh_atual": r["hh_atual"],
+            "hh_exec": soma,
+            "percentual": percentual_fmt,
+            "obs": r["obs"] or ""
         })
-    
-    os_data = []
 
+    os_data = []
     for r in os_rows:
-    
-        data_fim_prazo = (
-            r["dt_previsao_fim"]
-            if r["dt_previsao_fim"]
-            else r["rf_dt_envio_sup"]
-        )
-        
-        prazo, restante = calcular_prazo(
-            r["dt_inicio"],
-            data_fim_prazo,
-            r["dt_conclusao"]
-        )
-    
-        minutos = horas_por_os.get(r["codigo"], 0)
-    
-        hh = minutos // 60
-        mm = minutos % 60
-    
-        hh_exec = f"{hh:02d}:{mm:02d}"
-    
-        dt_fim = r["dt_previsao_fim"]
-        if not dt_fim:
-            dt_fim = r["rf_dt_envio_sup"]
-    
+        data_fim_prazo = r["dt_previsao_fim"] or r["rf_dt_envio_sup"]
+        prazo, restante = calcular_prazo(r["dt_inicio"], data_fim_prazo, r["dt_conclusao"])
+        minutos = int(horas_por_os.get(r["codigo"], 0) or 0)
+        hh_exec = f"{minutos//60:02d}:{minutos%60:02d}"
         os_data.append({
             "codigo": r["codigo"],
-            "item_paint": r["item_paint"],
+            "item_paint": r["item_paint_exercicio"],
             "resumo": r["resumo"],
             "unidade": r["unidade"],
             "coordenacao": r["coordenacao"],
             "equipe": r["equipe"],
             "observacao": r["observacao"],
             "status": r["status"],
-    
             "plan0100": r["plan0100"],
             "exec0100": r["exec0100"],
             "rp0100": r["rp0100"],
             "rf0100": r["rf0100"],
-    
             "hh_exec": hh_exec,
-    
             "dt_inicio": fmt(r["dt_inicio"]) if r["dt_inicio"] else "",
-            "dt_fim": fmt(dt_fim) if dt_fim else "",
-    
+            "dt_fim": fmt(data_fim_prazo) if data_fim_prazo else "",
             "prazo": prazo,
             "restante": restante,
-    
             "dt_conclusao": fmt(r["dt_conclusao"])
         })
 
@@ -5200,7 +4909,7 @@ def admin_projetos():
 
     total_hh_display = hh_from_hours_integer(total_hh)
 
-    html = """
+    html = f"<h2>Gerenciar Projetos — PAINT {ano}</h2>" + """
     <style>
         body, html { margin:0; padding:0; width:100vw; }
         .container, #content { width:100% !important; max-width:100% !important; margin:0 !important; padding:10px 20px !important; }
@@ -5341,7 +5050,6 @@ def admin_projetos():
         }
        
     </style>
-    <h2>Gerenciar Projetos</h2>
     <div style='display:flex; gap:20px; margin-bottom:18px; flex-wrap:wrap;'>
     """
 
@@ -5548,6 +5256,7 @@ def visao_consolidada():
         return redirect('/')
 
     import json
+    ano = ano_atual()
     con = get_db()
     cur = con.cursor()
 
@@ -5576,11 +5285,12 @@ def visao_consolidada():
                SUM(h.duracao_minutos) AS total
         FROM horas h
         JOIN colaboradores c ON c.id = h.colaborador_id
+        WHERE EXTRACT(YEAR FROM h.data) = %s
         GROUP BY c.nome
         ORDER BY c.nome
     """
 
-    cur.execute(sql_colab)
+    cur.execute(sql_colab, (ano,))
     tabela_colab = cur.fetchall()
 
     total_colab = {nome: 0 for _, nome in MESES}
@@ -5604,19 +5314,21 @@ def visao_consolidada():
         )
 
     sql_os = f"""
-        SELECT o.codigo, o.item_paint, o.resumo,
+        SELECT o.codigo, p.item_paint, o.resumo,
                p.tipo_atividade, p.objeto, p.objetivo_geral,
                {",".join(selects_mes_os)},
                SUM(h.duracao_minutos) AS total
         FROM horas h
-        JOIN os o ON o.codigo = h.os_codigo
-        LEFT JOIN projeto_paint p ON p.item_paint = o.item_paint
-        GROUP BY o.codigo, o.item_paint, o.resumo,
+        JOIN os_paint op ON op.id = h.os_paint_id
+        JOIN os o ON o.id = op.os_id
+        JOIN projeto_paint p ON p.id = op.projeto_paint_id
+        WHERE op.ano = %s
+        GROUP BY o.codigo, p.item_paint, o.resumo,
                  p.tipo_atividade, p.objeto, p.objetivo_geral
-        ORDER BY o.item_paint, o.codigo
+        ORDER BY p.item_paint, o.codigo
     """
 
-    cur.execute(sql_os)
+    cur.execute(sql_os, (ano,))
     tabela_os = cur.fetchall()
 
     total_os = {nome: 0 for _, nome in MESES}
@@ -5634,9 +5346,10 @@ def visao_consolidada():
         SELECT EXTRACT(MONTH FROM data) AS mes,
                SUM(duracao_minutos) AS minutos
         FROM horas
+        WHERE EXTRACT(YEAR FROM data) = %s
         GROUP BY mes
         ORDER BY mes
-    """)
+    """, (ano,))
 
     mapa = {int(r["mes"]): round((r["minutos"] or 0) / 60, 2) for r in cur.fetchall()}
     totais_mensais = [mapa.get(i, 0) for i in range(1, 13)]
@@ -5649,7 +5362,7 @@ def visao_consolidada():
     # ---------------------------------------------------------------------- #
 
     html = """
-    <h2>Visão Consolidada</h2>
+    <h2>Visão Consolidada — PAINT {{ ano }}</h2>
 
     <div class='card'>
         <h3>Horas por Colaborador</h3>
@@ -5749,12 +5462,13 @@ def visao_consolidada():
     """
 
     # -------------------- FILTROS (LISTAS) --------------------
-    cur = get_db().cursor()
+    con_filtros = get_db()
+    cur = con_filtros.cursor()
 
     cur.execute("SELECT DISTINCT nome FROM colaboradores ORDER BY nome")
     lista_colab = [r["nome"] for r in cur.fetchall()]
     
-    cur.execute("SELECT DISTINCT item_paint FROM os WHERE item_paint IS NOT NULL ORDER BY item_paint")
+    cur.execute("SELECT item_paint FROM projeto_paint WHERE ano=%s ORDER BY item_paint", (ano,))
     lista_paint = [r["item_paint"] for r in cur.fetchall()]
     
     cur.execute("SELECT DISTINCT codigo FROM os ORDER BY codigo")
@@ -5764,41 +5478,32 @@ def visao_consolidada():
     f_paint = request.args.get("item_paint")
     f_os = request.args.get("os")
 
-    filtros = []
-    params = {}
+    filtros = ["EXTRACT(YEAR FROM h.data) = %(ano)s"]
+    params = {"ano": ano}
 
     if f_colab:
         filtros.append("c.nome = %(colab)s")
         params["colab"] = f_colab
-    
     if f_paint:
-        filtros.append("o.item_paint = %(paint)s")
+        filtros.append("p.item_paint = %(paint)s")
         params["paint"] = f_paint
-    
     if f_os:
         filtros.append("o.codigo = %(os)s")
         params["os"] = f_os
-    
-    where_sql = ""
-    if filtros:
-        where_sql = "WHERE " + " AND ".join(filtros)
-
+    where_sql = "WHERE " + " AND ".join(filtros)
 
     # ---------------------- GRÁFICO (TOTAL MENSAL) ----------------------
-    # Prepara lista de totais mensais (em horas float)
     totais_mensais = []
-
     for num, _ in MESES:
-        where_mes = "AND" if where_sql else "WHERE"
-
         cur.execute(f"""
-            SELECT
-                SUM(h.duracao_minutos) AS minutos
+            SELECT SUM(h.duracao_minutos) AS minutos
             FROM horas h
             LEFT JOIN colaboradores c ON c.id = h.colaborador_id
-            LEFT JOIN os o ON o.codigo = h.os_codigo
+            LEFT JOIN os_paint op ON op.id=h.os_paint_id
+            LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
+            LEFT JOIN os o ON o.id=op.os_id
             {where_sql}
-            {where_mes} EXTRACT(MONTH FROM h.data) = {int(num)}
+            AND EXTRACT(MONTH FROM h.data) = {int(num)}
         """, params)
 
         minutos = cur.fetchone()["minutos"] or 0
@@ -5810,6 +5515,7 @@ def visao_consolidada():
     <h3>Total de Horas por Mês</h3>
 
     <form method="get" style="margin-bottom:15px;">
+        <input type="hidden" name="ano" value="{{ ano }}">
         <label>Colaborador:</label>
         <select name="colaborador">
             <option value="">Todos</option>
@@ -5874,8 +5580,9 @@ new Chart(document.getElementById('graficoHoras'), {{
 </script>
 """
 
+    con_filtros.close()
     return render_template_string(BASE.replace("{% block content %}{% endblock %}", html),
-                                  user=session["user"], perfil=session["perfil"])
+                                  ano=ano, user=session["user"], perfil=session["perfil"])
 
 @app.route('/export')
 def export_csv():
@@ -5885,6 +5592,7 @@ def export_csv():
     import csv, io
 
     mes = request.args.get("mes")
+    ano = int(request.args.get("ano") or ano_atual())
 
     if not mes:
         return "Selecione um mês para exportar."
@@ -5920,6 +5628,7 @@ def export_csv():
         LEFT JOIN requisicoes r ON r.id = hr.requisicao_id
 
         WHERE EXTRACT(MONTH FROM h.data) = %s
+          AND EXTRACT(YEAR FROM h.data) = %s
 
         GROUP BY
             h.id, c.nome, h.data,
@@ -5927,7 +5636,7 @@ def export_csv():
             h.duracao, h.duracao_minutos, h.observacoes
 
         ORDER BY h.data
-    """, (mes,))
+    """, (mes, ano))
 
     rows = cur.fetchall()
     con.close()
@@ -5976,7 +5685,7 @@ def export_csv():
         output,
         mimetype="text/csv",
         as_attachment=True,
-        download_name=f"horas_mes_{mes}.csv"
+        download_name=f"horas_{ano}_{mes}.csv"
     )
 
 @app.route('/export_minhas')
@@ -12976,6 +12685,7 @@ def painel_audit():
     if "user" not in session:
         return redirect("/")
 
+    ano = ano_atual()
     conn = get_db()
     cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
 
@@ -12985,57 +12695,35 @@ def painel_audit():
 
     cur.execute("""
         SELECT COUNT(*) AS total
-        FROM projeto_paint
-    """)
+        FROM projeto_paint WHERE ano=%s
+    """, (ano,))
     total_paint = cur.fetchone()["total"] or 0
 
     cur.execute("""
         SELECT SUM(COALESCE(hh_atual,0)) AS total_hh
-        FROM projeto_paint
-    """)
+        FROM projeto_paint WHERE ano=%s
+    """, (ano,))
     total_hh = cur.fetchone()["total_hh"] or 0
 
     cur.execute("""
         SELECT
             p.*,
-    
             COALESCE(h.minutos_exec,0) AS minutos_exec,
-    
-            ROUND(
-                COALESCE(h.minutos_exec,0) / 60.0,
-                2
-            ) AS hh_exec,
-    
-            CASE
-                WHEN COALESCE(p.hh_atual,0) > 0
-                THEN ROUND(
-                    (
-                        COALESCE(h.minutos_exec,0) / 60.0
-                    ) / p.hh_atual * 100,
-                    2
-                )
-                ELSE 0
-            END AS percentual
-    
+            ROUND(COALESCE(h.minutos_exec,0) / 60.0, 2) AS hh_exec,
+            CASE WHEN COALESCE(p.hh_atual,0) > 0
+                 THEN ROUND((COALESCE(h.minutos_exec,0) / 60.0) / p.hh_atual * 100, 2)
+                 ELSE 0 END AS percentual
         FROM projeto_paint p
-    
         LEFT JOIN (
-    
-            SELECT
-                item_paint,
-                SUM(duracao_minutos) AS minutos_exec
-    
-            FROM horas
-    
-            WHERE item_paint IS NOT NULL
-    
-            GROUP BY item_paint
-    
-        ) h
-            ON h.item_paint = p.item_paint
-    
+            SELECT op.projeto_paint_id, SUM(h.duracao_minutos) AS minutos_exec
+            FROM horas h
+            JOIN os_paint op ON op.id=h.os_paint_id
+            WHERE op.ano=%s
+            GROUP BY op.projeto_paint_id
+        ) h ON h.projeto_paint_id=p.id
+        WHERE p.ano=%s
         ORDER BY p.item_paint
-    """)
+    """, (ano, ano))
     
     projetos = cur.fetchall()
     
@@ -13044,9 +12732,10 @@ def painel_audit():
     # =====================================================
 
     cur.execute("""
-        SELECT SUM(COALESCE(duracao_minutos,0)) AS minutos
-        FROM horas
-    """)
+        SELECT SUM(COALESCE(h.duracao_minutos,0)) AS minutos
+        FROM horas h JOIN os_paint op ON op.id=h.os_paint_id
+        WHERE op.ano=%s
+    """, (ano,))
     total_exec_min = cur.fetchone()["minutos"] or 0
 
     exec_hh = total_exec_min // 60
@@ -13067,23 +12756,17 @@ def painel_audit():
 
     cur.execute("""
         SELECT
-            item_paint,
-            SUM(duracao_minutos) AS minutos,
-        
-            FLOOR(
-                SUM(duracao_minutos)/60
-            )::int AS horas,
-        
-            MOD(
-                SUM(duracao_minutos),
-                60
-            )::int AS minutos_restantes
-        
-        FROM horas
-        WHERE item_paint IS NOT NULL
-        GROUP BY item_paint
+            p.item_paint,
+            SUM(h.duracao_minutos) AS minutos,
+            FLOOR(SUM(h.duracao_minutos)/60)::int AS horas,
+            MOD(SUM(h.duracao_minutos),60)::int AS minutos_restantes
+        FROM horas h
+        JOIN os_paint op ON op.id=h.os_paint_id
+        JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        WHERE op.ano=%s
+        GROUP BY p.id, p.item_paint
         ORDER BY minutos DESC
-    """)
+    """, (ano,))
     graf_horas_projeto = cur.fetchall()
 
     # =====================================================
@@ -13094,11 +12777,12 @@ def painel_audit():
         SELECT
             atividade,
             SUM(duracao_minutos) AS minutos
-        FROM horas
-        WHERE atividade IS NOT NULL
+        FROM horas h
+        JOIN os_paint op ON op.id=h.os_paint_id
+        WHERE atividade IS NOT NULL AND op.ano=%s
         GROUP BY atividade
         ORDER BY minutos DESC
-    """)
+    """, (ano,))
     graf_horas_atividade = cur.fetchall()
 
     # =====================================================
@@ -13107,8 +12791,9 @@ def painel_audit():
 
     cur.execute("""
         SELECT COUNT(*) AS total
-        FROM os
-    """)
+        FROM os o JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        WHERE COALESCE(o.arquivada,FALSE)=FALSE
+    """, (ano,))
     total_os = cur.fetchone()["total"] or 0
 
     # =====================================================
@@ -13117,30 +12802,30 @@ def painel_audit():
 
     cur.execute("""
         SELECT COUNT(*) AS qtd
-        FROM os
-        WHERE COALESCE(plan0100,0)=100
-    """)
+        FROM os o JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        WHERE COALESCE(o.arquivada,FALSE)=FALSE AND COALESCE(o.plan0100,0)=100
+    """, (ano,))
     os_plan = cur.fetchone()["qtd"] or 0
 
     cur.execute("""
         SELECT COUNT(*) AS qtd
-        FROM os
-        WHERE COALESCE(exec0100,0)=100
-    """)
+        FROM os o JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        WHERE COALESCE(o.arquivada,FALSE)=FALSE AND COALESCE(o.exec0100,0)=100
+    """, (ano,))
     os_exec = cur.fetchone()["qtd"] or 0
 
     cur.execute("""
         SELECT COUNT(*) AS qtd
-        FROM os
-        WHERE COALESCE(rp0100,0)=100
-    """)
+        FROM os o JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        WHERE COALESCE(o.arquivada,FALSE)=FALSE AND COALESCE(o.rp0100,0)=100
+    """, (ano,))
     os_rp = cur.fetchone()["qtd"] or 0
 
     cur.execute("""
         SELECT COUNT(*) AS qtd
-        FROM os
-        WHERE COALESCE(rf0100,0)=100
-    """)
+        FROM os o JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        WHERE COALESCE(o.arquivada,FALSE)=FALSE AND COALESCE(o.rf0100,0)=100
+    """, (ano,))
     os_rf = cur.fetchone()["qtd"] or 0
 
     # =====================================================
@@ -13149,15 +12834,15 @@ def painel_audit():
 
     cur.execute("""
         SELECT COUNT(*) AS total
-        FROM consultorias
-    """)
+        FROM consultorias WHERE EXTRACT(YEAR FROM data_lancamento)=%s
+    """, (ano,))
     total_consultorias = cur.fetchone()["total"] or 0
 
     cur.execute("""
         SELECT
             SUM(COALESCE(duracao_minutos,0)) AS minutos
-        FROM consultorias
-    """)
+        FROM consultorias WHERE EXTRACT(YEAR FROM data_lancamento)=%s
+    """, (ano,))
     min_consultorias = cur.fetchone()["minutos"] or 0
 
     hh_cons = min_consultorias // 60
@@ -13171,15 +12856,15 @@ def painel_audit():
 
     cur.execute("""
         SELECT COUNT(*) AS total
-        FROM atendimentos
-    """)
+        FROM atendimentos WHERE EXTRACT(YEAR FROM data_lancamento)=%s
+    """, (ano,))
     total_atendimentos = cur.fetchone()["total"] or 0
 
     cur.execute("""
         SELECT
             SUM(COALESCE(duracao_minutos,0)) AS minutos
-        FROM atendimentos
-    """)
+        FROM atendimentos WHERE EXTRACT(YEAR FROM data_lancamento)=%s
+    """, (ano,))
     min_atendimentos = cur.fetchone()["minutos"] or 0
 
     hh_at = min_atendimentos // 60
@@ -13205,6 +12890,7 @@ def painel_audit():
             COALESCE(duracao_minutos,0) AS minutos
     
         FROM consultorias
+        WHERE EXTRACT(YEAR FROM data_lancamento)=%s
     
         UNION ALL
     
@@ -13219,6 +12905,7 @@ def painel_audit():
             COALESCE(duracao_minutos,0) AS minutos
     
         FROM atendimentos
+        WHERE EXTRACT(YEAR FROM data_lancamento)=%s
     )
     
     SELECT
@@ -13236,7 +12923,7 @@ def painel_audit():
     GROUP BY secretaria
     
     ORDER BY minutos DESC
-    """)
+    """, (ano, ano))
     
     graf_secretarias = cur.fetchall()
 
@@ -13407,10 +13094,12 @@ def painel_audit():
     pizza_criterio = cur.fetchall()
 
     cur.execute("""
-        SELECT *
-        FROM os
-        ORDER BY codigo
-        """)
+        SELECT o.*
+        FROM os o
+        JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        WHERE COALESCE(o.arquivada,FALSE)=FALSE
+        ORDER BY o.codigo
+        """, (ano,))
     os_rows = cur.fetchall()
 
     # =====================================================
@@ -13445,7 +13134,8 @@ def painel_audit():
     cur.execute("""
     SELECT COUNT(*) AS qtd
     FROM os o
-    WHERE
+    JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+    WHERE COALESCE(o.arquivada,FALSE)=FALSE AND (
         COALESCE(o.plan0100,0) > 0
         OR COALESCE(o.exec0100,0) > 0
         OR COALESCE(o.rp0100,0) > 0
@@ -13454,9 +13144,11 @@ def painel_audit():
             SELECT 1
             FROM horas h
             WHERE h.os_codigo = o.codigo
+              AND h.os_paint_id=op.id
               AND COALESCE(h.duracao_minutos,0) > 0
         )
-    """)
+    )
+    """, (ano,))
     
     os_iniciadas = cur.fetchone()["qtd"] or 0
 
@@ -13468,17 +13160,17 @@ def painel_audit():
     cur.execute("""
         SELECT COUNT(*) AS total
         FROM projeto_paint
-        WHERE COALESCE(hh_atual,0) > 0
-    """)
+        WHERE ano=%s AND COALESCE(hh_atual,0) > 0
+    """, (ano,))
     
     paint_planejados = cur.fetchone()["total"] or 0
 
     cur.execute("""
-        SELECT COUNT(DISTINCT item_paint) AS total
-        FROM horas
-        WHERE item_paint IS NOT NULL
-          AND item_paint <> ''
-    """)
+        SELECT COUNT(DISTINCT op.projeto_paint_id) AS total
+        FROM horas h
+        JOIN os_paint op ON op.id=h.os_paint_id
+        WHERE op.ano=%s
+    """, (ano,))
     
     paint_executados = cur.fetchone()["total"] or 0
 
@@ -13807,7 +13499,7 @@ def painel_audit():
     
     <div class="dashboard">
     
-    <h1>📊 Auditoria - PAINT 2026</h1>
+    <h1>📊 Auditoria - PAINT {{ ano }}</h1>
     
     <div class="section-title">
     Visão Geral
@@ -13864,7 +13556,7 @@ def painel_audit():
 
     <div class="progress-box">
 
-    <h3 style="color:white !important;">% de Execução do PAINT 2026 - Projetos Em Execução</h3>
+    <h3 style="color:white !important;">% de Execução do PAINT {{ ano }} - Projetos Em Execução</h3>
 
     <div style="margin-bottom:10px;">
         {{ paint_executados }}
@@ -14601,6 +14293,7 @@ function filterTable(inputId,tableId){
         # usuário
         user=session["user"],
         perfil=session["perfil"],
+        ano=ano,
     
         # visão geral
         total_paint=total_paint,

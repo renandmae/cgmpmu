@@ -2187,6 +2187,7 @@ def os_page():
         return 'Exercício inválido.', 400
 
     arquivadas = request.args.get('arquivadas') == '1'
+    sem_vinculo = request.args.get('sem_vinculo') == '1'
     con = get_db()
     cur = con.cursor()
     cur.execute('SELECT nome FROM colaboradores ORDER BY nome')
@@ -2236,36 +2237,60 @@ def os_page():
             con.close()
             return f"Não foi possível cadastrar a O.S.: {e}", 400
 
-    cur.execute("""
-        SELECT o.*,
-               p.item_paint AS item_paint_exercicio,
-               op.id AS os_paint_id,
-               COALESCE(hh.minutos,0) AS minutos_ano
-        FROM os o
-        LEFT JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
-        LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
-        LEFT JOIN (
-            SELECT os_paint_id, SUM(COALESCE(duracao_minutos,0)) AS minutos
-            FROM horas
-            WHERE EXTRACT(YEAR FROM data)::INTEGER=%s
-            GROUP BY os_paint_id
-        ) hh ON hh.os_paint_id=op.id
-        WHERE COALESCE(o.arquivada,FALSE)=%s
-        ORDER BY o.codigo
-    """, (ano, ano, arquivadas))
+    if sem_vinculo:
+        # Visão auxiliar: permite localizar O.S. antigas ainda não associadas
+        # ao exercício selecionado e vinculá-las pela tela de edição.
+        cur.execute("""
+            SELECT o.*,
+                   NULL::TEXT AS item_paint_exercicio,
+                   NULL::BIGINT AS os_paint_id,
+                   0::BIGINT AS minutos_ano
+            FROM os o
+            WHERE COALESCE(o.arquivada,FALSE)=%s
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM os_paint op
+                  WHERE op.os_id=o.id AND op.ano=%s
+              )
+            ORDER BY o.codigo
+        """, (arquivadas, ano))
+    else:
+        # A listagem normal contém SOMENTE O.S. vinculadas ao PAINT deste ano.
+        cur.execute("""
+            SELECT o.*,
+                   p.item_paint AS item_paint_exercicio,
+                   op.id AS os_paint_id,
+                   COALESCE(hh.minutos,0) AS minutos_ano
+            FROM os o
+            JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+            JOIN projeto_paint p ON p.id=op.projeto_paint_id
+            LEFT JOIN (
+                SELECT os_paint_id, SUM(COALESCE(duracao_minutos,0)) AS minutos
+                FROM horas
+                WHERE EXTRACT(YEAR FROM data)::INTEGER=%s
+                GROUP BY os_paint_id
+            ) hh ON hh.os_paint_id=op.id
+            WHERE COALESCE(o.arquivada,FALSE)=%s
+            ORDER BY o.codigo
+        """, (ano, ano, arquivadas))
     rows = cur.fetchall()
     anos_disponiveis = anos_paint_opcoes(cur, ano)
     con.close()
 
     html = f"<h3>Cadastro de O.S. — Exercício {ano}</h3>"
-    html += f"<p>Esta tela lista todas as O.S. {'arquivadas' if arquivadas else 'não arquivadas'}. O item PAINT e as horas exibidos correspondem ao exercício selecionado.</p>"
+    if sem_vinculo:
+        html += f"<p>Exibindo O.S. {'arquivadas' if arquivadas else 'não arquivadas'} que ainda <b>não possuem vínculo</b> com o PAINT {ano}. Use Editar/vincular para associá-las a um item deste exercício.</p>"
+    else:
+        html += f"<p>Exibindo somente O.S. {'arquivadas' if arquivadas else 'não arquivadas'} vinculadas a algum item do PAINT {ano}. O campo de horas considera exclusivamente os lançamentos desse exercício.</p>"
     html += "<form method='get' style='max-width:280px;margin-bottom:15px;'>"
-    html += "<label>Exercício para consultar/vincular:</label><select name='ano' onchange='this.form.submit()'>"
+    html += "<label>Exercício:</label><select name='ano' onchange='this.form.submit()'>"
     for a in anos_disponiveis:
         html += f"<option value='{a}' {'selected' if a==ano else ''}>{a}</option>"
     html += "</select>"
     if arquivadas:
         html += "<input type='hidden' name='arquivadas' value='1'>"
+    if sem_vinculo:
+        html += "<input type='hidden' name='sem_vinculo' value='1'>"
     html += "</form>"
     html += "<form method='post'>"
     html += f"<input type='hidden' name='ano' value='{ano}'>"
@@ -2296,18 +2321,38 @@ def os_page():
     html += "<div>Flags: <label><input type='checkbox' name='plan'> PLAN</label> <label><input type='checkbox' name='exec'> EXEC</label> <label><input type='checkbox' name='rp'> RP</label> <label><input type='checkbox' name='rf'> RF</label></div>"
     html += "<div>Data início: <input type='date' name='dt_inicio'></div><div>Previsão fim: <input type='date' name='dt_previsao_fim'></div><div>Data conclusão: <input type='date' name='dt_conclusao'></div>"
     html += "<button class='btn' " + ("disabled" if not items else "") + ">Adicionar O.S.</button></form>"
-    html += f"<div style='margin:15px 0;display:flex;gap:10px;'><a class='btn' href='/os?ano={ano}&arquivadas={0 if arquivadas else 1}'>{'Ver ativas' if arquivadas else 'Ver arquivadas'}</a><a class='btn' href='/os/import?ano={ano}'>Importar</a></div>"
-    html += f"<h4>O.S. {'arquivadas' if arquivadas else 'não arquivadas'} — {ano}</h4><input id='searchInput' placeholder='Pesquisar...' style='width:100%;'>"
+    base_qs = f"ano={ano}&arquivadas={1 if arquivadas else 0}"
+    if sem_vinculo:
+        html += f"<div style='margin:15px 0;display:flex;gap:10px;flex-wrap:wrap;'><a class='btn' href='/os?ano={ano}&arquivadas={1 if arquivadas else 0}'>Ver O.S. vinculadas ao PAINT {ano}</a><a class='btn' href='/os/import?ano={ano}'>Importar</a><a class='btn' href='/os?ano={ano}&arquivadas={1 if arquivadas else 0}&sem_vinculo=1'>Atualizar pendentes</a></div>"
+    else:
+        html += f"<div style='margin:15px 0;display:flex;gap:10px;flex-wrap:wrap;'><a class='btn' href='/os?ano={ano}&arquivadas={1 if arquivadas else 0}&sem_vinculo=1'>Ver O.S. sem vínculo no PAINT {ano}</a><a class='btn' href='/os/import?ano={ano}'>Importar</a></div>"
+    html += f"<div style='margin:0 0 15px 0;'><a class='btn' href='/os?ano={ano}&arquivadas={0 if arquivadas else 1}{'&sem_vinculo=1' if sem_vinculo else ''}'>{'Ver O.S. não arquivadas' if arquivadas else 'Ver O.S. arquivadas'}</a></div>"
+    tipo_lista = 'sem vínculo' if sem_vinculo else 'vinculadas'
+    html += f"<h4>O.S. {tipo_lista} — {'arquivadas' if arquivadas else 'não arquivadas'} — {ano}</h4><input id='searchInput' placeholder='Pesquisar...' style='width:100%;'>"
     html += f"<table id='tabelaOS'><thead><tr><th>Código</th><th>Item PAINT {ano}</th><th>Resumo</th><th>HH Executadas {ano}</th><th>Status</th><th>Início</th><th>Prev. Fim</th><th>Ações</th></tr></thead><tbody>"
     for r in rows:
         fim = r['dt_previsao_fim'] or r.get('rf_dt_envio_sup')
         item_atual = r['item_paint_exercicio'] or 'Não vinculado neste exercício'
         minutos = int(r['minutos_ano'] or 0)
         hh_exec = f"{minutos//60:02d}:{minutos%60:02d}"
+        modo_retorno = f"&sem_vinculo=1" if sem_vinculo else ""
+        estado_arquivo = '0' if arquivadas else '1'
+        acao_arquivo = 'Desarquivar' if arquivadas else 'Arquivar'
         html += f"""
         <tr><td>{r['codigo']}</td><td>{item_atual}</td><td>{r['resumo'] or ''}</td><td><b>{hh_exec}</b></td><td>{r['status'] or ''}</td>
         <td>{fmt(r['dt_inicio'])}</td><td>{fmt(fim)}</td>
-        <td><a class='btn' href='/os/view/{r['id']}?ano={ano}'>Ver</a> <a class='btn' href='/os/edit/{r['id']}?ano={ano}'>Editar/vincular</a></td></tr>
+        <td style='white-space:nowrap;'>
+          <a class='btn' href='/os/view/{r['id']}?ano={ano}'>Ver</a>
+          <a class='btn' href='/os/edit/{r['id']}?ano={ano}'>Editar/vincular</a>
+          <form method='post' action='/os/arquivamento/{r['id']}' style='display:inline;' onsubmit="return confirm('{acao_arquivo} esta O.S.?');">
+            <input type='hidden' name='ano' value='{ano}'><input type='hidden' name='arquivada' value='{estado_arquivo}'>
+            <button class='btn' type='submit'>{acao_arquivo}</button>
+          </form>
+          <form method='post' action='/os/excluir/{r['id']}' style='display:inline;' onsubmit="return confirm('Excluir definitivamente esta O.S.? A exclusão só será permitida se não houver horas ou outros registros vinculados.');">
+            <input type='hidden' name='ano' value='{ano}'>
+            <button class='btn btn-danger' type='submit'>Excluir</button>
+          </form>
+        </td></tr>
         """
     html += "</tbody></table><script>document.getElementById('searchInput').addEventListener('input',function(){let f=this.value.toLowerCase();document.querySelectorAll('#tabelaOS tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(f)?'':'none');});</script>"
     return render_template_string(BASE.replace('{% block content %}{% endblock %}', html),
@@ -2334,8 +2379,8 @@ def os_gestao():
                COALESCE(p.item_paint, 'Sem vínculo PAINT no exercício') AS item_paint_exercicio,
                COALESCE(hh.minutos,0) AS minutos_ano
         FROM os o
-        LEFT JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
-        LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        JOIN projeto_paint p ON p.id=op.projeto_paint_id
         LEFT JOIN (
             SELECT os_paint_id, SUM(COALESCE(duracao_minutos,0)) AS minutos
             FROM horas
@@ -2376,7 +2421,7 @@ def os_gestao():
     for a in anos_disponiveis:
         html += f"<option value='{a}' {'selected' if a==ano else ''}>{a}</option>"
     html += "</select></form>"
-    html += "<p>São exibidas todas as O.S. não arquivadas. A coluna de horas considera somente lançamentos do exercício selecionado.</p>"
+    html += f"<p>São exibidas somente as O.S. não arquivadas e vinculadas ao PAINT {ano}. A coluna de horas considera exclusivamente os lançamentos desse exercício.</p>"
     html += "<div class='filtro'><input type='text' id='searchInput' placeholder='Filtrar...'></div>"
     html += f"""
     <div class='linha header'>
@@ -2446,9 +2491,9 @@ def os_rh():
         FROM os o
         JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
         JOIN colaboradores c ON
-            o.equipe ILIKE '%' || c.nome || '%' OR
-            o.coordenacao ILIKE '%' || c.nome || '%' OR
-            o.supervisao ILIKE '%' || c.nome || '%'
+            o.equipe ILIKE '%%' || c.nome || '%%' OR
+            o.coordenacao ILIKE '%%' || c.nome || '%%' OR
+            o.supervisao ILIKE '%%' || c.nome || '%%'
         LEFT JOIN os_status_user s
             ON s.os_codigo = o.codigo AND s.colaborador = c.nome
         LEFT JOIN horas h
@@ -2599,19 +2644,133 @@ def os_rh():
         ano=ano
     )
 
+@app.route('/os/arquivamento/<int:id>', methods=['POST'])
+def os_arquivamento(id):
+    if 'user' not in session:
+        return redirect('/')
+    if session['perfil'] != 'admin':
+        return 'Acesso negado', 403
+
+    try:
+        ano = int(request.form.get('ano') or ano_atual())
+    except (TypeError, ValueError):
+        ano = ano_atual()
+    novo_estado = request.form.get('arquivada') == '1'
+
+    con = get_db()
+    cur = con.cursor()
+    cur.execute("UPDATE os SET arquivada=%s WHERE id=%s", (novo_estado, id))
+    con.commit()
+    con.close()
+    return redirect(f'/os?ano={ano}')
+
+
 @app.route('/os/delete/<int:id>')
 def os_delete(id):
+    # Compatibilidade com links antigos: esta rota continua arquivando,
+    # não realiza exclusão física.
     if 'user' not in session:
         return redirect('/')
     if session['perfil'] != 'admin':
         return 'Acesso negado'
+
+    try:
+        ano = int(request.args.get('ano') or ano_atual())
+    except (TypeError, ValueError):
+        ano = ano_atual()
 
     con = get_db()
     cur = con.cursor()
     cur.execute("UPDATE os SET arquivada=TRUE WHERE id=%s", (id,))
     con.commit()
     con.close()
-    return redirect('/os')
+    return redirect(f'/os?ano={ano}')
+
+
+@app.route('/os/excluir/<int:id>', methods=['POST'])
+def os_excluir(id):
+    """Exclusão física somente quando a O.S. não tem histórico/relacionamentos."""
+    if 'user' not in session:
+        return redirect('/')
+    if session['perfil'] != 'admin':
+        return 'Acesso negado', 403
+
+    try:
+        ano = int(request.form.get('ano') or ano_atual())
+    except (TypeError, ValueError):
+        ano = ano_atual()
+
+    con = get_db()
+    cur = con.cursor()
+    try:
+        cur.execute("SELECT id, codigo FROM os WHERE id=%s FOR UPDATE", (id,))
+        registro = cur.fetchone()
+        if not registro:
+            con.close()
+            return 'O.S. não encontrada.', 404
+
+        codigo = registro['codigo']
+        cur.execute("""
+            SELECT COUNT(*) AS quantidade
+            FROM horas h
+            WHERE h.os_codigo=%s
+               OR h.os_paint_id IN (SELECT id FROM os_paint WHERE os_id=%s)
+        """, (codigo, id))
+        total_dependencias = int(cur.fetchone()['quantidade'] or 0)
+
+        # Verifica tabelas relacionadas de forma defensiva: algumas bases podem
+        # ainda não ter todas as tabelas opcionais de recomendações/monitoramento.
+        tabelas_relacionadas = [
+            ('delegacoes', 'os_codigo'),
+            ('requisicoes', 'os_codigo'),
+            ('recomendacoes', 'os_codigo'),
+            ('os_status_user', 'os_codigo'),
+            ('recomendacao_monitoramento_config', 'os_codigo'),
+            ('recomendacao_monitoramentos', 'os_codigo'),
+            ('atendimentos', 'os_codigo'),
+            ('consultorias', 'os_codigo'),
+        ]
+        for tabela, coluna in tabelas_relacionadas:
+            cur.execute("""
+                SELECT EXISTS (
+                    SELECT 1
+                    FROM information_schema.columns
+                    WHERE table_schema='public'
+                      AND table_name=%s
+                      AND column_name=%s
+                ) AS existe
+            """, (tabela, coluna))
+            if cur.fetchone()['existe']:
+                consulta = psycopg_sql.SQL(
+                    'SELECT COUNT(*) AS quantidade FROM public.{} WHERE {}=%s'
+                ).format(psycopg_sql.Identifier(tabela), psycopg_sql.Identifier(coluna))
+                cur.execute(consulta, (codigo,))
+                total_dependencias += int(cur.fetchone()['quantidade'] or 0)
+
+        if total_dependencias:
+            con.rollback()
+            con.close()
+            html = f"""
+                <h3>Não foi possível excluir a O.S. {codigo}</h3>
+                <p>Esta O.S. possui {total_dependencias} registro(s) relacionado(s), como horas, delegações, requisições ou histórico de monitoramento.</p>
+                <p>Para preservar esses dados, a exclusão física foi bloqueada. Você ainda pode arquivar a O.S., caso não deva aparecer nas listagens normais.</p>
+                <a class='btn' href='/os?ano={ano}'>Voltar para O.S.</a>
+                <a class='btn' href='/os/edit/{id}?ano={ano}'>Editar O.S.</a>
+            """
+            return render_template_string(BASE.replace('{% block content %}{% endblock %}', html),
+                                          user=session['user'], perfil=session['perfil']), 409
+
+        # Sem registros dependentes: remove primeiro a associação anual e depois a O.S.
+        cur.execute("DELETE FROM os_paint WHERE os_id=%s", (id,))
+        cur.execute("DELETE FROM os WHERE id=%s", (id,))
+        con.commit()
+        con.close()
+        return redirect(f'/os?ano={ano}')
+
+    except Exception as exc:
+        con.rollback()
+        con.close()
+        return f"Não foi possível excluir a O.S.: {exc}", 409
 
 @app.route('/os/delete_all')
 def os_delete_all():
@@ -4840,8 +4999,8 @@ def admin_projetos():
     cur.execute("""
         SELECT o.*, p.item_paint AS item_paint_exercicio, op.projeto_paint_id
         FROM os o
-        LEFT JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
-        LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        JOIN projeto_paint p ON p.id=op.projeto_paint_id
         WHERE COALESCE(o.arquivada,FALSE)=FALSE
         ORDER BY o.codigo
     """, (ano,))

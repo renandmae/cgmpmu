@@ -13,6 +13,7 @@ from datetime import date
 from zoneinfo import ZoneInfo
 import os
 import psycopg2
+from psycopg2 import sql as psycopg_sql
 import psycopg2.extras
 from psycopg2 import IntegrityError
 from datetime import datetime
@@ -54,15 +55,29 @@ def data_atual_iso():
     return data_hora_local().date().isoformat()
 
 
-def anos_paint_opcoes(cur, ano_selecionado=None):
-    """Years available in PAINT screens, including future planning years."""
+PAINT_ANO_INICIAL = 2026
+
+
+def normalizar_ano_paint(valor=None):
+    """Aceita somente exercícios do PAINT entre 2026 e o ano atual + 1."""
     atual = ano_atual()
-    anos = set(range(atual - 2, atual + 6))  # current year plus five future years
-    cur.execute("SELECT DISTINCT ano FROM projeto_paint WHERE ano IS NOT NULL")
-    anos.update(int(r["ano"]) for r in cur.fetchall() if r["ano"] is not None)
-    if ano_selecionado is not None:
-        anos.add(int(ano_selecionado))
-    return sorted(anos, reverse=True)
+    limite = max(PAINT_ANO_INICIAL, atual + 1)
+    try:
+        ano = int(valor) if valor not in (None, "") else atual
+    except (TypeError, ValueError):
+        ano = atual
+
+    if ano < PAINT_ANO_INICIAL or ano > limite:
+        ano = atual
+
+    # Proteção adicional caso o sistema seja executado antes de 2026.
+    return min(max(ano, PAINT_ANO_INICIAL), limite)
+
+
+def anos_paint_opcoes(cur=None, ano_selecionado=None):
+    """Lista somente 2026 até o ano atual + 1, sem anos anteriores ou distantes."""
+    limite = max(PAINT_ANO_INICIAL, ano_atual() + 1)
+    return list(range(PAINT_ANO_INICIAL, limite + 1))[::-1]
 
 
 def obter_vinculo_os_paint(cur, os_id, ano=None):
@@ -1941,7 +1956,7 @@ def paint():
         return 'Acesso negado'
 
     try:
-        ano = int(request.form.get('ano') or request.args.get('ano') or ano_atual())
+        ano = normalizar_ano_paint(request.form.get('ano') or request.args.get('ano'))
         if ano < 2000 or ano > 2200:
             raise ValueError
     except (TypeError, ValueError):
@@ -2064,7 +2079,7 @@ def paint_import():
     if session['perfil'] != 'admin':
         return 'Acesso negado'
 
-    ano = int(request.form.get('ano') or ano_atual())
+    ano = normalizar_ano_paint(request.form.get('ano'))
     data = request.form.get('bulk_data', '')
     if not data.strip():
         return "Nenhum dado fornecido", 400
@@ -2152,7 +2167,7 @@ def delete_all_projetos():
         return redirect('/')
     if session['perfil'] != 'admin':
         return 'Acesso negado'
-    ano = int(request.args.get('ano') or ano_atual())
+    ano = normalizar_ano_paint(request.args.get('ano'))
     con = get_db()
     cur = con.cursor()
     cur.execute("""
@@ -2180,7 +2195,7 @@ def os_page():
         return 'Acesso negado'
 
     try:
-        ano = int(request.form.get('ano') or request.args.get('ano') or ano_atual())
+        ano = normalizar_ano_paint(request.form.get('ano') or request.args.get('ano'))
         if ano < 2000 or ano > 2200:
             raise ValueError
     except (TypeError, ValueError):
@@ -2366,7 +2381,7 @@ def os_gestao():
         return 'Acesso negado'
 
     try:
-        ano = int(request.args.get('ano') or ano_atual())
+        ano = normalizar_ano_paint(request.args.get('ano'))
         if ano < 2000 or ano > 2200:
             raise ValueError
     except (TypeError, ValueError):
@@ -2473,7 +2488,7 @@ def os_rh():
     con = get_db()
     cur = con.cursor()
     try:
-        ano = int(request.args.get('ano') or ano_atual())
+        ano = normalizar_ano_paint(request.args.get('ano'))
         if ano < 2000 or ano > 2200:
             raise ValueError
     except (TypeError, ValueError):
@@ -2652,7 +2667,7 @@ def os_arquivamento(id):
         return 'Acesso negado', 403
 
     try:
-        ano = int(request.form.get('ano') or ano_atual())
+        ano = normalizar_ano_paint(request.form.get('ano'))
     except (TypeError, ValueError):
         ano = ano_atual()
     novo_estado = request.form.get('arquivada') == '1'
@@ -2675,7 +2690,7 @@ def os_delete(id):
         return 'Acesso negado'
 
     try:
-        ano = int(request.args.get('ano') or ano_atual())
+        ano = normalizar_ano_paint(request.args.get('ano'))
     except (TypeError, ValueError):
         ano = ano_atual()
 
@@ -2696,7 +2711,7 @@ def os_excluir(id):
         return 'Acesso negado', 403
 
     try:
-        ano = int(request.form.get('ano') or ano_atual())
+        ano = normalizar_ano_paint(request.form.get('ano'))
     except (TypeError, ValueError):
         ano = ano_atual()
 
@@ -2833,7 +2848,7 @@ def os_view(id):
         # ---------------- FILTROS ----------------
         modo = request.args.get('modo', 'recentes')  # recentes | todos | mes
         mes = request.args.get('mes')
-        ano = int(request.args.get('ano') or ano_atual())
+        ano = normalizar_ano_paint(request.args.get('ano'))
 
         cur.execute("""
             SELECT op.id AS os_paint_id, p.item_paint
@@ -3177,7 +3192,7 @@ def os_edit(id):
     colabs = [r['nome'] for r in cur.fetchall()]
 
     try:
-        ano = int(request.form.get('ano') or request.args.get('ano') or ano_atual())
+        ano = normalizar_ano_paint(request.form.get('ano') or request.args.get('ano'))
         if ano < 2000 or ano > 2200:
             raise ValueError
     except (TypeError, ValueError):
@@ -3664,7 +3679,7 @@ def os_import():
         return 'Acesso negado'
 
     try:
-        ano = int(request.form.get('ano') or request.args.get('ano') or ano_atual())
+        ano = normalizar_ano_paint(request.form.get('ano') or request.args.get('ano'))
         if ano < 2000 or ano > 2200:
             raise ValueError
     except (TypeError, ValueError):
@@ -4303,7 +4318,7 @@ def relatorios():
     if 'user' not in session:
         return redirect('/')
 
-    ano = int(request.args.get('ano') or ano_atual())
+    ano = normalizar_ano_paint(request.args.get('ano'))
     con = get_db()
     cur = con.cursor()
     perfil = session['perfil']
@@ -4945,7 +4960,7 @@ def admin_projetos():
             """
             
     try:
-        ano = int(request.args.get('ano') or ano_atual())
+        ano = normalizar_ano_paint(request.args.get('ano'))
         if ano < 2000 or ano > 2200:
             raise ValueError
     except (TypeError, ValueError):
@@ -5776,7 +5791,7 @@ def export_csv():
     import csv, io
 
     mes = request.args.get("mes")
-    ano = int(request.args.get("ano") or ano_atual())
+    ano = normalizar_ano_paint(request.args.get("ano"))
 
     if not mes:
         return "Selecione um mês para exportar."
@@ -12869,9 +12884,10 @@ def painel_audit():
     if "user" not in session:
         return redirect("/")
 
-    ano = ano_atual()
+    ano = normalizar_ano_paint(request.args.get("ano"))
     conn = get_db()
     cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    anos_disponiveis = anos_paint_opcoes(cur, ano)
 
     # =====================================================
     # PROJETOS PAINT
@@ -12910,6 +12926,26 @@ def painel_audit():
     """, (ano, ano))
     
     projetos = cur.fetchall()
+
+    # O.S. vinculadas a cada item do exercício selecionado (não usa o item legado da O.S.).
+    cur.execute("""
+        SELECT
+            op.projeto_paint_id,
+            STRING_AGG(o.codigo, ', ' ORDER BY o.codigo) AS os_list
+        FROM os_paint op
+        JOIN os o ON o.id = op.os_id
+        WHERE op.ano = %s
+          AND COALESCE(o.arquivada,FALSE)=FALSE
+        GROUP BY op.projeto_paint_id
+    """, (ano,))
+    os_por_projeto = {
+        r["projeto_paint_id"]: (r["os_list"] or "")
+        for r in cur.fetchall()
+    }
+    paint_data_audit = [
+        dict(r, os_list=os_por_projeto.get(r["id"], ""))
+        for r in projetos
+    ]
     
     # =====================================================
     # HORAS EXECUTADAS
@@ -13278,9 +13314,12 @@ def painel_audit():
     pizza_criterio = cur.fetchall()
 
     cur.execute("""
-        SELECT o.*
+        SELECT
+            o.*,
+            p.item_paint AS item_paint_exercicio
         FROM os o
         JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        JOIN projeto_paint p ON p.id=op.projeto_paint_id
         WHERE COALESCE(o.arquivada,FALSE)=FALSE
         ORDER BY o.codigo
         """, (ano,))
@@ -13684,7 +13723,17 @@ def painel_audit():
     <div class="dashboard">
     
     <h1>📊 Auditoria - PAINT {{ ano }}</h1>
-    
+
+    <form method="get" style="max-width:280px;margin:0 0 25px 0;color:white;">
+        <label for="ano_audit" style="display:block;margin-bottom:6px;">Exercício do PAINT</label>
+        <select id="ano_audit" name="ano" onchange="this.form.submit()"
+                style="width:100%;padding:10px;border-radius:8px;border:1px solid #64748b;">
+            {% for a in anos_disponiveis %}
+                <option value="{{ a }}" {% if a == ano %}selected{% endif %}>{{ a }}</option>
+            {% endfor %}
+        </select>
+    </form>
+
     <div class="section-title">
     Visão Geral
     </div>
@@ -14073,7 +14122,7 @@ def painel_audit():
             <tr>
             
             <td>{{ r.codigo }}</td>
-            <td>{{ r.item_paint }}</td>
+            <td>{{ r.item_paint_exercicio }}</td>
             <td>{{ r.resumo }}</td>
             <td>{{ r.unidade }}</td>
             <td>{{ r.coordenacao }}</td>
@@ -14478,6 +14527,7 @@ function filterTable(inputId,tableId){
         user=session["user"],
         perfil=session["perfil"],
         ano=ano,
+        anos_disponiveis=anos_disponiveis,
     
         # visão geral
         total_paint=total_paint,
@@ -14514,7 +14564,7 @@ function filterTable(inputId,tableId){
         valor_criterio=valor_criterio or [],
     
         # tabelas
-        paint_data=projetos,
+        paint_data=paint_data_audit,
 
         os_rows=os_rows,
 

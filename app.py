@@ -54,6 +54,17 @@ def data_atual_iso():
     return data_hora_local().date().isoformat()
 
 
+def anos_paint_opcoes(cur, ano_selecionado=None):
+    """Years available in PAINT screens, including future planning years."""
+    atual = ano_atual()
+    anos = set(range(atual - 2, atual + 6))  # current year plus five future years
+    cur.execute("SELECT DISTINCT ano FROM projeto_paint WHERE ano IS NOT NULL")
+    anos.update(int(r["ano"]) for r in cur.fetchall() if r["ano"] is not None)
+    if ano_selecionado is not None:
+        anos.add(int(ano_selecionado))
+    return sorted(anos, reverse=True)
+
+
 def obter_vinculo_os_paint(cur, os_id, ano=None):
     ano = int(ano or ano_atual())
     cur.execute("""
@@ -1929,7 +1940,13 @@ def paint():
     if session['perfil'] != 'admin':
         return 'Acesso negado'
 
-    ano = int(request.form.get('ano') or request.args.get('ano') or ano_atual())
+    try:
+        ano = int(request.form.get('ano') or request.args.get('ano') or ano_atual())
+        if ano < 2000 or ano > 2200:
+            raise ValueError
+    except (TypeError, ValueError):
+        return 'Exercício inválido.', 400
+
     con = get_db()
     cur = con.cursor()
 
@@ -1944,7 +1961,7 @@ def paint():
         try:
             hh_atual = int(request.form.get('hh_atual') or 0)
             if hh_atual < 0 or not item:
-                raise ValueError
+                raise ValueError('Informe um item PAINT e HH Atual não negativa.')
             cur.execute("""
                 INSERT INTO projeto_paint
                     (ano, classificacao, item_paint, tipo_atividade, objeto,
@@ -1967,29 +1984,31 @@ def paint():
         FROM os_paint op
         JOIN horas h ON h.os_paint_id = op.id
         WHERE op.ano=%s
+          AND EXTRACT(YEAR FROM h.data)::INTEGER=%s
         GROUP BY op.projeto_paint_id
-    """, (ano,))
+    """, (ano, ano))
     mapa_horas = {r['projeto_paint_id']: (r['minutos'] or 0) for r in cur.fetchall()}
 
-    cur.execute("SELECT DISTINCT ano FROM projeto_paint ORDER BY ano DESC")
-    anos_disponiveis = [r['ano'] for r in cur.fetchall()]
-    if ano not in anos_disponiveis:
-        anos_disponiveis.append(ano)
-        anos_disponiveis.sort(reverse=True)
+    anos_disponiveis = anos_paint_opcoes(cur, ano)
     con.close()
 
     html = f"<h3>Gestão do PAINT — Exercício {ano}</h3>"
-    html += "<form method='get' style='max-width:260px;'>"
+    html += "<form method='get' style='max-width:280px;margin-bottom:15px;'>"
     html += "<label>Exercício para consultar:</label><select name='ano' onchange='this.form.submit()'>"
     for a in anos_disponiveis:
         html += f"<option value='{a}' {'selected' if a==ano else ''}>{a}</option>"
     html += "</select></form>"
-    html += f"<p>O exercício atual do sistema é <b>{ano_atual()}</b>. Novos lançamentos de horas usam automaticamente esse exercício.</p>"
+    html += f"<p>Exercício corrente do sistema: <b>{ano_atual()}</b>. O PAINT pode ser preparado antecipadamente para exercícios futuros; os lançamentos de horas continuam restritos ao exercício corrente.</p>"
     html += """
     <details open>
       <summary><b>Cadastrar item PAINT</b></summary>
       <form method='post'>
-        <input type='hidden' name='ano' value='__ANO__'>
+        <div><label>Exercício do item PAINT:</label><select name='ano' required>
+    """
+    for a in anos_disponiveis:
+        html += f"<option value='{a}' {'selected' if a==ano else ''}>{a}</option>"
+    html += """
+        </select></div>
         <div>Classificação:
           <select name='classificacao'>
             <option value='Obrigatório'>Obrigatório</option>
@@ -2005,13 +2024,15 @@ def paint():
         <div>Data Inicial: <input type='date' name='dt_ini'></div>
         <div>Data Final: <input type='date' name='dt_fim'></div>
         <div>HH Atual: <input type='number' min='0' step='1' name='hh_atual' value='0'></div>
-        <button class='btn'>Adicionar</button>
+        <button class='btn'>Adicionar ao exercício selecionado</button>
       </form>
     </details>
     <h3>Importar múltiplos Projetos PAINT</h3>
     <form method='post' action='/paint/import'>
-      <input type='hidden' name='ano' value='__ANO__'>
-      <p>Cole uma linha por projeto, separando colunas por TAB. Formato: Classificação, Item, Tipo, Objeto, Objetivo, Data Inicial, Data Final, HH Atual.</p>
+    """
+    html += f"<input type='hidden' name='ano' value='{ano}'>"
+    html += """
+      <p>Importar para o exercício selecionado acima. Cole uma linha por projeto, separando colunas por TAB ou ponto e vírgula. Formato: Classificação, Item, Tipo, Objeto, Objetivo, Data Inicial, Data Final, HH Atual.</p>
       <textarea name='bulk_data' rows='10' style='width:100%'></textarea>
       <button class='btn'>Importar projetos</button>
     </form>
@@ -2019,8 +2040,7 @@ def paint():
     <input type='text' id='searchPaint' placeholder='Pesquisar projetos...' style='width:100%;padding:6px;margin:8px 0;'>
     <table id='tabelaPaint'>
       <thead><tr><th>Item</th><th>Classif.</th><th>Tipo</th><th>Dt. Início</th><th>Dt. Fim</th><th>HH Atual</th><th>HH Executada</th><th>% Executado</th><th>Ações</th></tr></thead><tbody>
-    """.replace('__ANO__', str(ano))
-
+    """
     for p in projetos:
         minutos = int(mapa_horas.get(p['id'], 0) or 0)
         soma = f"{minutos//60:02d}:{minutos%60:02d}"
@@ -2036,11 +2056,6 @@ def paint():
     html += "</tbody></table><script>document.getElementById('searchPaint').addEventListener('input',function(){let f=this.value.toLowerCase();document.querySelectorAll('#tabelaPaint tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(f)?'':'none');});</script>"
     return render_template_string(BASE.replace("{% block content %}{% endblock %}", html),
                                   user=session['user'], perfil=session['perfil'])
-
-from datetime import datetime
-
-from datetime import datetime
-from psycopg2 import IntegrityError
 
 @app.route('/paint/import', methods=['POST'])
 def paint_import():
@@ -2164,7 +2179,13 @@ def os_page():
     if session['perfil'] != 'admin':
         return 'Acesso negado'
 
-    ano = ano_atual()
+    try:
+        ano = int(request.form.get('ano') or request.args.get('ano') or ano_atual())
+        if ano < 2000 or ano > 2200:
+            raise ValueError
+    except (TypeError, ValueError):
+        return 'Exercício inválido.', 400
+
     arquivadas = request.args.get('arquivadas') == '1'
     con = get_db()
     cur = con.cursor()
@@ -2195,18 +2216,21 @@ def os_page():
             projeto = cur.fetchone()
             if not projeto:
                 raise ValueError(f'Selecione um item do PAINT {ano}.')
+            # Mantém o campo legado preenchido, enquanto os relatórios anuais usam os IDs.
             cur.execute("""
                 INSERT INTO os
                     (codigo,item_paint,resumo,unidade,supervisao,coordenacao,equipe,
                      observacao,status,plan,exec,rp,rf,dt_inicio,dt_previsao_fim,dt_conclusao,arquivada)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,FALSE)
                 RETURNING id
-            """, (codigo, projeto['item_paint'], resumo, unidade, supervisao,
-                  coordenacao, equipe, observacao, status, plan, exec_, rp, rf,
-                  dt_inicio, dt_previsao_fim, dt_conclusao))
+            """, (codigo, projeto['item_paint'] if ano == ano_atual() else None,
+                  resumo, unidade, supervisao, coordenacao, equipe, observacao,
+                  status, plan, exec_, rp, rf, dt_inicio, dt_previsao_fim, dt_conclusao))
             os_id = cur.fetchone()['id']
             salvar_vinculo_os_paint(cur, os_id, int(projeto_id), ano)
             con.commit()
+            con.close()
+            return redirect(f'/os?ano={ano}')
         except Exception as e:
             con.rollback()
             con.close()
@@ -2215,24 +2239,43 @@ def os_page():
     cur.execute("""
         SELECT o.*,
                p.item_paint AS item_paint_exercicio,
-               op.id AS os_paint_id
+               op.id AS os_paint_id,
+               COALESCE(hh.minutos,0) AS minutos_ano
         FROM os o
         LEFT JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
         LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        LEFT JOIN (
+            SELECT os_paint_id, SUM(COALESCE(duracao_minutos,0)) AS minutos
+            FROM horas
+            WHERE EXTRACT(YEAR FROM data)::INTEGER=%s
+            GROUP BY os_paint_id
+        ) hh ON hh.os_paint_id=op.id
         WHERE COALESCE(o.arquivada,FALSE)=%s
         ORDER BY o.codigo
-    """, (ano, arquivadas))
+    """, (ano, ano, arquivadas))
     rows = cur.fetchall()
+    anos_disponiveis = anos_paint_opcoes(cur, ano)
     con.close()
 
-    html = f"<h3>Cadastro de O.S. — PAINT {ano}</h3>"
-    html += f"<p>Uma O.S. pode ter somente um item PAINT por exercício. O vínculo de outros anos é preservado.</p>"
+    html = f"<h3>Cadastro de O.S. — Exercício {ano}</h3>"
+    html += f"<p>Esta tela lista todas as O.S. {'arquivadas' if arquivadas else 'não arquivadas'}. O item PAINT e as horas exibidos correspondem ao exercício selecionado.</p>"
+    html += "<form method='get' style='max-width:280px;margin-bottom:15px;'>"
+    html += "<label>Exercício para consultar/vincular:</label><select name='ano' onchange='this.form.submit()'>"
+    for a in anos_disponiveis:
+        html += f"<option value='{a}' {'selected' if a==ano else ''}>{a}</option>"
+    html += "</select>"
+    if arquivadas:
+        html += "<input type='hidden' name='arquivadas' value='1'>"
+    html += "</form>"
     html += "<form method='post'>"
+    html += f"<input type='hidden' name='ano' value='{ano}'>"
     html += "<div>Código: <input name='codigo' required></div>"
-    html += "<div>Item PAINT: <select name='projeto_paint_id' required><option value=''>Selecione</option>"
+    html += f"<div>Item PAINT {ano}: <select name='projeto_paint_id' required><option value=''>Selecione</option>"
     for it in items:
         html += f"<option value='{it['id']}'>{it['item_paint']}</option>"
     html += "</select></div>"
+    if not items:
+        html += f"<p style='color:#b45309'>Ainda não existem itens cadastrados no PAINT {ano}. Cadastre-os em <a href='/paint?ano={ano}'>Gestão do PAINT</a> antes de criar/vincular O.S.</p>"
     html += "<div>Resumo: <input name='resumo'></div>"
     html += """
     <div>Unidade:
@@ -2252,18 +2295,19 @@ def os_page():
     html += "<div>Status: <select name='status'><option>Andamento</option><option>RP-Syria</option><option>RP-MariaCristina</option><option>Concluido</option></select></div>"
     html += "<div>Flags: <label><input type='checkbox' name='plan'> PLAN</label> <label><input type='checkbox' name='exec'> EXEC</label> <label><input type='checkbox' name='rp'> RP</label> <label><input type='checkbox' name='rf'> RF</label></div>"
     html += "<div>Data início: <input type='date' name='dt_inicio'></div><div>Previsão fim: <input type='date' name='dt_previsao_fim'></div><div>Data conclusão: <input type='date' name='dt_conclusao'></div>"
-    html += "<button class='btn'>Adicionar O.S.</button></form>"
-    html += f"<div style='margin:15px 0;display:flex;gap:10px;'><a class='btn' href='/os?arquivadas={0 if arquivadas else 1}'>{'Ver ativas' if arquivadas else 'Ver arquivadas'}</a><a class='btn' href='/os/import'>Importar</a></div>"
-    html += f"<h4>O.S. {'arquivadas' if arquivadas else 'ativas'} — {ano}</h4><input id='searchInput' placeholder='Pesquisar...' style='width:100%;'>"
-    html += "<table id='tabelaOS'><thead><tr><th>Código</th><th>Item PAINT " + str(ano) + "</th><th>Resumo</th><th>Status</th><th>Início</th><th>Prev. Fim</th><th>Ações</th></tr></thead><tbody>"
+    html += "<button class='btn' " + ("disabled" if not items else "") + ">Adicionar O.S.</button></form>"
+    html += f"<div style='margin:15px 0;display:flex;gap:10px;'><a class='btn' href='/os?ano={ano}&arquivadas={0 if arquivadas else 1}'>{'Ver ativas' if arquivadas else 'Ver arquivadas'}</a><a class='btn' href='/os/import?ano={ano}'>Importar</a></div>"
+    html += f"<h4>O.S. {'arquivadas' if arquivadas else 'não arquivadas'} — {ano}</h4><input id='searchInput' placeholder='Pesquisar...' style='width:100%;'>"
+    html += f"<table id='tabelaOS'><thead><tr><th>Código</th><th>Item PAINT {ano}</th><th>Resumo</th><th>HH Executadas {ano}</th><th>Status</th><th>Início</th><th>Prev. Fim</th><th>Ações</th></tr></thead><tbody>"
     for r in rows:
         fim = r['dt_previsao_fim'] or r.get('rf_dt_envio_sup')
-        prazo, restante = calcular_prazo(r['dt_inicio'], fim, r['dt_conclusao'])
         item_atual = r['item_paint_exercicio'] or 'Não vinculado neste exercício'
+        minutos = int(r['minutos_ano'] or 0)
+        hh_exec = f"{minutos//60:02d}:{minutos%60:02d}"
         html += f"""
-        <tr><td>{r['codigo']}</td><td>{item_atual}</td><td>{r['resumo'] or ''}</td><td>{r['status'] or ''}</td>
+        <tr><td>{r['codigo']}</td><td>{item_atual}</td><td>{r['resumo'] or ''}</td><td><b>{hh_exec}</b></td><td>{r['status'] or ''}</td>
         <td>{fmt(r['dt_inicio'])}</td><td>{fmt(fim)}</td>
-        <td><a class='btn' href='/os/view/{r['id']}'>Ver</a> <a class='btn' href='/os/edit/{r['id']}'>Editar</a></td></tr>
+        <td><a class='btn' href='/os/view/{r['id']}?ano={ano}'>Ver</a> <a class='btn' href='/os/edit/{r['id']}?ano={ano}'>Editar/vincular</a></td></tr>
         """
     html += "</tbody></table><script>document.getElementById('searchInput').addEventListener('input',function(){let f=this.value.toLowerCase();document.querySelectorAll('#tabelaOS tbody tr').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(f)?'':'none');});</script>"
     return render_template_string(BASE.replace('{% block content %}{% endblock %}', html),
@@ -2276,32 +2320,34 @@ def os_gestao():
     if session['perfil'] != 'admin':
         return 'Acesso negado'
 
+    try:
+        ano = int(request.args.get('ano') or ano_atual())
+        if ano < 2000 or ano > 2200:
+            raise ValueError
+    except (TypeError, ValueError):
+        return 'Exercício inválido.', 400
+
     con = get_db()
     cur = con.cursor()
-
-    ano = ano_atual()
     cur.execute("""
         SELECT o.*,
-               COALESCE(p.item_paint, 'Sem vínculo PAINT no exercício') AS item_paint
+               COALESCE(p.item_paint, 'Sem vínculo PAINT no exercício') AS item_paint_exercicio,
+               COALESCE(hh.minutos,0) AS minutos_ano
         FROM os o
         LEFT JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
         LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        LEFT JOIN (
+            SELECT os_paint_id, SUM(COALESCE(duracao_minutos,0)) AS minutos
+            FROM horas
+            WHERE EXTRACT(YEAR FROM data)::INTEGER=%s
+            GROUP BY os_paint_id
+        ) hh ON hh.os_paint_id=op.id
         WHERE COALESCE(o.arquivada,FALSE)=FALSE
         ORDER BY o.codigo
-    """, (ano,))
+    """, (ano, ano))
     rows = cur.fetchall()
-
+    anos_disponiveis = anos_paint_opcoes(cur, ano)
     con.close()
-
-    def fmt_data(d):
-        if not d:
-            return '-'
-        if isinstance(d, str):
-            try:
-                d = datetime.fromisoformat(d)
-            except:
-                return d
-        return d.strftime('%d/%m/%Y')
 
     def pct(v):
         v = int(v or 0)
@@ -2309,161 +2355,61 @@ def os_gestao():
             return f"<span class='pct-ok'>🏁 {v}%</span>"
         return f"{v}%"
 
-    html = """
+    html = f"""
     <style>
-    .titulo-page {
-        text-align:center;
-        font-size:28px;
-        font-weight:bold;
-        margin:20px 0;
-        color:#2c5aa0;
-    }
-
-    .filtro {
-        margin-bottom:20px;
-    }
-
-    .filtro input {
-        width:100%;
-        padding:10px;
-        font-size:16px;
-        border-radius:8px;
-        border:1px solid #ccc;
-    }
-
-    .linha {
-        display:grid;
-        grid-template-columns: 1fr 2fr 1fr 2fr 1fr 0.7fr 0.7fr 0.7fr 0.7fr 0.5fr 0.5fr;
-        gap:10px;
-        align-items:center;
-        border:2px solid #2c5aa0;
-        border-radius:12px;
-        padding:10px;
-        margin-bottom:10px;
-        background:#eef3fb;
-        font-size:14px;
-    }
-
-    .header {
-        font-weight:bold;
-        background:#dbe7ff;
-    }
-
-    .cell {
-        border-right:2px solid #2c5aa0;
-        padding-right:8px;
-    }
-
-    .cell:last-child {
-        border-right:none;
-    }
-
-    .icon-btn {
-        display:flex;
-        justify-content:center;
-        align-items:center;
-        width:34px;
-        height:34px;
-        border-radius:50%;
-        text-decoration:none;
-        font-size:16px;
-        font-weight:bold;
-        transition:0.2s;
-    }
-
-    .icon-view {
-        background:#dbeafe;
-        color:#1d4ed8;
-    }
-    
-    .icon-view:hover {
-        background:#bfdbfe;
-    }
-    
-    .icon-edit {
-        background:#fef3c7;
-        color:#b45309;
-    }
-    
-    .icon-edit:hover {
-        background:#fde68a;
-    }
-
-    .pct-ok {
-        font-weight: bold;
-        color: #15803d;
-        background: #dcfce7;
-        padding: 2px 6px;
-        border-radius: 6px;
-    }
+    .titulo-page {{text-align:center;font-size:26px;font-weight:bold;margin:20px 0;color:#2c5aa0;}}
+    .filtro {{margin:15px 0;}}
+    .filtro input {{width:100%;padding:10px;font-size:16px;border-radius:8px;border:1px solid #ccc;}}
+    .linha {{display:grid;grid-template-columns:1fr 1.2fr 2fr 1fr 1.2fr .65fr .65fr .65fr .65fr .8fr .45fr .45fr;gap:8px;align-items:center;border:2px solid #2c5aa0;border-radius:12px;padding:10px;margin-bottom:9px;background:#eef3fb;font-size:13px;}}
+    .header {{font-weight:bold;background:#dbe7ff;}}
+    .cell {{overflow-wrap:anywhere;}}
+    .pct-ok {{font-weight:bold;color:#15803d;background:#dcfce7;padding:2px 6px;border-radius:6px;}}
+    .icon-btn {{display:flex;justify-content:center;align-items:center;width:32px;height:32px;border-radius:50%;text-decoration:none;font-size:16px;font-weight:bold;}}
+    .icon-view {{background:#dbeafe;color:#1d4ed8;}}
+    .icon-edit {{background:#fef3c7;color:#b45309;}}
     </style>
-
-    <div class="titulo-page">
-        Controle das Ordens de Serviço
-    </div>
-
-    <div class="filtro">
-        <input type="text" id="searchInput" placeholder="Filtrar...">
-    </div>
-
-    <div class="linha header">
-        <div class="cell">OS</div>
-        <div class="cell">Descrição</div>
-        <div class="cell">Diretoria</div>
-        <div class="cell">Equipe</div>
-        <div class="cell">Prazo</div>
-        <div class="cell">Planej.</div>
-        <div class="cell">Exec.</div>
-        <div class="cell">RP</div>
-        <div class="cell">RF</div>
-        <div>Ver</div>
-        <div>Editar</div>
+    <div class='titulo-page'>Controle das Ordens de Serviço — PAINT {ano}</div>
+    <form method='get' style='max-width:280px;'>
+      <label>Exercício para visualizar as horas:</label>
+      <select name='ano' onchange='this.form.submit()'>
+    """
+    for a in anos_disponiveis:
+        html += f"<option value='{a}' {'selected' if a==ano else ''}>{a}</option>"
+    html += "</select></form>"
+    html += "<p>São exibidas todas as O.S. não arquivadas. A coluna de horas considera somente lançamentos do exercício selecionado.</p>"
+    html += "<div class='filtro'><input type='text' id='searchInput' placeholder='Filtrar...'></div>"
+    html += f"""
+    <div class='linha header'>
+      <div class='cell'>OS</div><div class='cell'>Item PAINT {ano}</div><div class='cell'>Descrição</div>
+      <div class='cell'>Unidade</div><div class='cell'>Equipe</div><div class='cell'>PLAN</div>
+      <div class='cell'>EXEC</div><div class='cell'>RP</div><div class='cell'>RF</div>
+      <div class='cell'>HH {ano}</div><div>Ver</div><div>Editar</div>
     </div>
     """
-
     for r in rows:
-    
-        data_fim_prazo = (
-            r['dt_previsao_fim']
-            if r['dt_previsao_fim']
-            else r['rf_dt_envio_sup']
-        )
-    
+        m = int(r['minutos_ano'] or 0)
+        hhmm = f"{m//60:02d}:{m%60:02d}"
         html += f"""
-        <div class="linha row">
-            <div class="cell">{r['codigo']}</div>
-            <div class="cell">{r['resumo'] or ''}</div>
-            <div class="cell">{r['unidade'] or ''}</div>
-            <div class="cell">{r['equipe'] or ''}</div>
-            <div class="cell">{fmt_data(data_fim_prazo)}</div>
-            <div class="cell">{pct(r.get('plan0100'))}</div>
-            <div class="cell">{pct(r.get('exec0100'))}</div>
-            <div class="cell">{pct(r.get('rp0100'))}</div>
-            <div class="cell">{pct(r.get('rf0100'))}</div>
-            <a href="/os/view/{r['id']}" class="icon-btn icon-view">ℹ</a>
-            <a href="/os/edit/{r['id']}" class="icon-btn icon-edit">✏</a>
+        <div class='linha row'>
+          <div class='cell'>{r['codigo']}</div><div class='cell'>{r['item_paint_exercicio']}</div>
+          <div class='cell'>{r['resumo'] or ''}</div><div class='cell'>{r['unidade'] or ''}</div>
+          <div class='cell'>{r['equipe'] or ''}</div><div class='cell'>{pct(r.get('plan0100'))}</div>
+          <div class='cell'>{pct(r.get('exec0100'))}</div><div class='cell'>{pct(r.get('rp0100'))}</div>
+          <div class='cell'>{pct(r.get('rf0100'))}</div><div class='cell'><b>{hhmm}</b></div>
+          <a href='/os/view/{r['id']}?ano={ano}' class='icon-btn icon-view'>ℹ</a>
+          <a href='/os/edit/{r['id']}?ano={ano}' class='icon-btn icon-edit'>✏</a>
         </div>
         """
-
     html += """
     <script>
-    document.getElementById("searchInput").addEventListener("keyup", function() {
-        let filter = this.value.toLowerCase();
-        let rows = document.querySelectorAll(".row");
-
-        rows.forEach(row => {
-            let text = row.innerText.toLowerCase();
-            row.style.display = text.includes(filter) ? "" : "none";
-        });
+    document.getElementById('searchInput').addEventListener('input',function(){
+      let f=this.value.toLowerCase();
+      document.querySelectorAll('.linha.row').forEach(r=>r.style.display=r.innerText.toLowerCase().includes(f)?'':'none');
     });
     </script>
     """
-
-    return render_template_string(
-        BASE.replace('{% block content %}{% endblock %}', html),
-        user=session['user'],
-        perfil=session['perfil']
-    )
+    return render_template_string(BASE.replace('{% block content %}{% endblock %}', html),
+                                  user=session['user'], perfil=session['perfil'])
 
 @app.route('/os/rh')
 def os_rh():
@@ -2481,7 +2427,12 @@ def os_rh():
 
     con = get_db()
     cur = con.cursor()
-    ano = ano_atual()
+    try:
+        ano = int(request.args.get('ano') or ano_atual())
+        if ano < 2000 or ano > 2200:
+            raise ValueError
+    except (TypeError, ValueError):
+        return 'Exercício inválido.', 400
 
     # O relatório acompanha somente O.S. vinculadas ao PAINT do exercício corrente.
     cur.execute("""
@@ -2501,13 +2452,16 @@ def os_rh():
         LEFT JOIN os_status_user s
             ON s.os_codigo = o.codigo AND s.colaborador = c.nome
         LEFT JOIN horas h
-            ON h.os_paint_id = op.id AND h.colaborador_id = c.id
+            ON h.os_paint_id = op.id
+           AND h.colaborador_id = c.id
+           AND EXTRACT(YEAR FROM h.data)::INTEGER = %s
         WHERE COALESCE(o.arquivada,FALSE)=FALSE
         GROUP BY c.nome, o.codigo, o.resumo, s.status, s.observacao
         ORDER BY o.codigo, c.nome
-    """, (ano,))
+    """, (ano, ano))
 
     rows = cur.fetchall()
+    anos_disponiveis = anos_paint_opcoes(cur, ano)
     con.close()
 
     html = """
@@ -2578,11 +2532,17 @@ def os_rh():
     <div class="titulo-page">
         Controle de Pessoal das Ordens de Serviço — PAINT {{ ano }}
     </div>
-
+    <form method="get" style="max-width:280px;margin:10px 0 15px 0;">
+        <label>Exercício:</label>
+        <select name="ano" onchange="this.form.submit()">
+    """
+    for a in anos_disponiveis:
+        html += f"<option value='{a}' {'selected' if a == ano else ''}>{a}</option>"
+    html += """
+    </select></form>
     <div class="filtro">
         <input type="text" id="searchInput" placeholder="Filtrar...">
     </div>
-
     <div class="linha header">
         <div class="cell">Servidor</div>
         <div class="cell">OS</div>
@@ -3057,7 +3017,15 @@ def os_edit(id):
     cur.execute('SELECT nome FROM colaboradores ORDER BY nome')
     colabs = [r['nome'] for r in cur.fetchall()]
 
-    ano = ano_atual()
+    try:
+        ano = int(request.form.get('ano') or request.args.get('ano') or ano_atual())
+        if ano < 2000 or ano > 2200:
+            raise ValueError
+    except (TypeError, ValueError):
+        con.close()
+        return 'Exercício inválido.', 400
+
+    anos_disponiveis = anos_paint_opcoes(cur, ano)
     vinculo_atual = obter_vinculo_os_paint(cur, id, ano)
     projeto_atual_id = vinculo_atual['projeto_paint_id'] if vinculo_atual else None
 
@@ -3139,8 +3107,10 @@ def os_edit(id):
             # ---- atualiza OS ----
             cur.execute("""
                 UPDATE os SET 
-                    codigo=%s, item_paint=%s, resumo=%s, unidade=%s, supervisao=%s, 
-                    coordenacao=%s, equipe=%s, observacao=%s, status=%s, 
+                    codigo=%s,
+                    item_paint=CASE WHEN %s THEN %s ELSE item_paint END,
+                    resumo=%s, unidade=%s, supervisao=%s,
+                    coordenacao=%s, equipe=%s, observacao=%s, status=%s,
                     plan=%s, exec=%s, rp=%s, rf=%s,
                     dt_inicio=%s, dt_previsao_fim=%s, dt_conclusao=%s,
             
@@ -3152,7 +3122,7 @@ def os_edit(id):
             
                 WHERE id=%s
             """, (
-                codigo_novo, item, resumo, unidade, supervisao,
+                codigo_novo, (ano == ano_atual()), item, resumo, unidade, supervisao,
                 coordenacao, equipe, observacao, status,
                 plan, exec_, rp, rf,
                 dt_inicio, dt_previsao_fim, dt_conc,
@@ -3194,7 +3164,7 @@ def os_edit(id):
             return f"Erro ao atualizar O.S: {e}"
 
         con.close()
-        return redirect('/os/gestao')
+        return redirect(f'/os/gestao?ano={ano}')
 
     con.close()
 
@@ -3259,24 +3229,32 @@ def os_edit(id):
         width:100%;
     }}
     </style>
-    
+
     <h2 style="display:flex;align-items:center;gap:10px;">
         📄 <span>Ordem de Serviço nº {os['codigo']}</span>
     </h2>
-    
+    <p>Você está editando o vínculo anual da O.S. para o exercício {ano}. A mesma O.S. pode receber um item PAINT diferente em outro exercício.</p>
+    <form method='get' action='/os/edit/{id}' style='max-width:300px;margin-bottom:15px;'>
+        <label>Escolher exercício do vínculo:</label>
+        <select name='ano' onchange='this.form.submit()'>
+    """
+    for a in anos_disponiveis:
+        sel_ano = 'selected' if a == ano else ''
+        html += f"<option value='{a}' {sel_ano}>{a}</option>"
+    html += f"""
+        </select>
+    </form>
     <form method='post'>
-    
+    <input type='hidden' name='ano' value='{ano}'>
     <div class="card">
     <div class="titulo">📌 Dados Gerais</div>
-    
     <div class="grid">
         <div>Código:<br><input name='codigo' value='{os['codigo']}'></div>
-    
         <div>Item PAINT ({ano}):<br>
             <select name='projeto_paint_id' required>
                 <option value=''>Selecione o item do PAINT {ano}</option>
     """
-    
+
     for it in items:
         sel = "selected" if it['id'] == projeto_atual_id else ""
         html += f"<option value='{it['id']}' {sel}>{it['item_paint']}</option>"
@@ -3507,7 +3485,7 @@ def os_edit(id):
     
     <div style="margin-top:15px;">
         <button class='btn btn-primary'>Salvar</button>
-        <a class='btn' href='/os'>Voltar</a>
+        <a class='btn' href='/os?ano={ano}'>Voltar</a>
     </div>
     
     </form>
@@ -3526,7 +3504,13 @@ def os_import():
     if session['perfil'] != 'admin':
         return 'Acesso negado'
 
-    ano = ano_atual()
+    try:
+        ano = int(request.form.get('ano') or request.args.get('ano') or ano_atual())
+        if ano < 2000 or ano > 2200:
+            raise ValueError
+    except (TypeError, ValueError):
+        return 'Exercício inválido.', 400
+
     msg = ''
     if request.method == 'POST':
         texto = request.form.get('texto', '').strip()
@@ -3536,44 +3520,51 @@ def os_import():
 
         def conv_bool(v):
             return 1 if (v or '').strip().upper() in ('TRUE', 'SIM', '1', 'X') else 0
+
         def conv_data(v):
             v = (v or '').strip()
-            if not v: return None
+            if not v:
+                return None
             for f in ('%d/%m/%Y', '%Y-%m-%d'):
-                try: return datetime.strptime(v, f).date()
-                except ValueError: pass
+                try:
+                    return datetime.strptime(v, f).date()
+                except ValueError:
+                    pass
             return None
 
         for i, linha in enumerate(texto.splitlines()):
-            if not linha.strip(): continue
-            if i == 0 and linha.lower().startswith('os'): continue
+            if not linha.strip():
+                continue
+            if i == 0 and linha.lower().startswith('os'):
+                continue
             partes = linha.split('\t')
             if len(partes) < 2:
                 ignorados += 1
                 continue
             codigo = partes[0].strip()
             item_paint = partes[1].strip()
-            resumo = partes[2].strip() if len(partes)>2 else ''
-            unidade = partes[3].strip() if len(partes)>3 else ''
-            dt_inicio = conv_data(partes[4]) if len(partes)>4 else None
-            dt_fim = conv_data(partes[5]) if len(partes)>5 else None
-            supervisao = partes[6].strip() if len(partes)>6 else ''
-            coordenacao = partes[7].strip() if len(partes)>7 else ''
-            equipe = partes[8].strip() if len(partes)>8 else ''
-            plan = conv_bool(partes[9]) if len(partes)>9 else 0
-            exec_ = conv_bool(partes[10]) if len(partes)>10 else 0
-            rp = conv_bool(partes[11]) if len(partes)>11 else 0
-            rf = conv_bool(partes[12]) if len(partes)>12 else 0
-            status = partes[13].strip() if len(partes)>13 else None
-            dt_conclusao = conv_data(partes[14]) if len(partes)>14 else None
-            observacao = partes[15].strip() if len(partes)>15 else None
-            cur.execute("SAVEPOINT os_import_linha")
+            resumo = partes[2].strip() if len(partes) > 2 else ''
+            unidade = partes[3].strip() if len(partes) > 3 else ''
+            dt_inicio = conv_data(partes[4]) if len(partes) > 4 else None
+            dt_fim = conv_data(partes[5]) if len(partes) > 5 else None
+            supervisao = partes[6].strip() if len(partes) > 6 else ''
+            coordenacao = partes[7].strip() if len(partes) > 7 else ''
+            equipe = partes[8].strip() if len(partes) > 8 else ''
+            plan = conv_bool(partes[9]) if len(partes) > 9 else 0
+            exec_ = conv_bool(partes[10]) if len(partes) > 10 else 0
+            rp = conv_bool(partes[11]) if len(partes) > 11 else 0
+            rf = conv_bool(partes[12]) if len(partes) > 12 else 0
+            status = partes[13].strip() if len(partes) > 13 else None
+            dt_conclusao = conv_data(partes[14]) if len(partes) > 14 else None
+            observacao = partes[15].strip() if len(partes) > 15 else None
+
+            cur.execute('SAVEPOINT os_import_linha')
             try:
                 cur.execute("SELECT id FROM projeto_paint WHERE ano=%s AND item_paint=%s", (ano, item_paint))
                 projeto = cur.fetchone()
                 if not projeto:
-                    cur.execute("ROLLBACK TO SAVEPOINT os_import_linha")
-                    cur.execute("RELEASE SAVEPOINT os_import_linha")
+                    cur.execute('ROLLBACK TO SAVEPOINT os_import_linha')
+                    cur.execute('RELEASE SAVEPOINT os_import_linha')
                     ignorados += 1
                     continue
                 cur.execute("""
@@ -3583,26 +3574,42 @@ def os_import():
                          status,dt_conclusao,arquivada)
                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,FALSE)
                     RETURNING id
-                """, (codigo,item_paint,resumo,unidade,dt_inicio,dt_fim,
+                """, (codigo,item_paint if ano == ano_atual() else None,
+                      resumo,unidade,dt_inicio,dt_fim,
                       supervisao,coordenacao,equipe,observacao,plan,exec_,rp,rf,
                       status,dt_conclusao))
                 os_id = cur.fetchone()['id']
                 salvar_vinculo_os_paint(cur, os_id, projeto['id'], ano)
-                cur.execute("RELEASE SAVEPOINT os_import_linha")
+                cur.execute('RELEASE SAVEPOINT os_import_linha')
                 inseridos += 1
             except Exception:
-                cur.execute("ROLLBACK TO SAVEPOINT os_import_linha")
-                cur.execute("RELEASE SAVEPOINT os_import_linha")
+                cur.execute('ROLLBACK TO SAVEPOINT os_import_linha')
+                cur.execute('RELEASE SAVEPOINT os_import_linha')
                 ignorados += 1
+
         con.commit()
         con.close()
         msg = f"Importadas: {inseridos} | Ignoradas: {ignorados}. O item PAINT deve existir no exercício {ano}."
 
+    con = get_db()
+    cur = con.cursor()
+    anos_disponiveis = anos_paint_opcoes(cur, ano)
+    con.close()
+
     html = f"""
       <h3>Importar O.S. — PAINT {ano}</h3>
       <p>Formato TAB: Código | Item PAINT | Resumo | Unidade | Início | Previsão fim | Supervisão | Coordenação | Equipe | PLAN | EXEC | RP | RF | Status | Conclusão | Observação</p>
-      <form method='post'><textarea name='texto' rows='18' style='width:100%;'></textarea><br><button class='btn'>Importar</button></form>
-      <p><b>{msg}</b></p><a class='btn' href='/os'>Voltar</a>
+      <form method='post'>
+        <label>Exercício de destino:</label><select name='ano'>
+    """
+    for a in anos_disponiveis:
+        html += f"<option value='{a}' {'selected' if a == ano else ''}>{a}</option>"
+    html += f"""
+        </select>
+        <textarea name='texto' rows='18' style='width:100%;'></textarea><br>
+        <button class='btn'>Importar</button>
+      </form>
+      <p><b>{msg}</b></p><a class='btn' href='/os?ano={ano}'>Voltar</a>
     """
     return render_template_string(BASE.replace('{% block content %}{% endblock %}', html),
                                   user=session['user'], perfil=session['perfil'])
@@ -4778,7 +4785,12 @@ def admin_projetos():
             </span>
             """
             
-    ano = ano_atual()
+    try:
+        ano = int(request.args.get('ano') or ano_atual())
+        if ano < 2000 or ano > 2200:
+            raise ValueError
+    except (TypeError, ValueError):
+        return 'Exercício inválido.', 400
     conn = get_db()
     cur = conn.cursor()
 
@@ -4801,7 +4813,8 @@ def admin_projetos():
         FROM horas h
         JOIN os_paint op ON op.id=h.os_paint_id
         WHERE op.ano=%s
-    """, (ano,))
+          AND EXTRACT(YEAR FROM h.data)::INTEGER=%s
+    """, (ano, ano))
     total_exec_min = cur.fetchone()["minutos"] or 0
     exec_hh = total_exec_min // 60
     exec_mm = total_exec_min % 60
@@ -4819,15 +4832,16 @@ def admin_projetos():
         FROM os_paint op
         JOIN horas h ON h.os_paint_id=op.id
         WHERE op.ano=%s
+          AND EXTRACT(YEAR FROM h.data)::INTEGER=%s
         GROUP BY op.projeto_paint_id
-    """, (ano,))
+    """, (ano, ano))
     horas_por_paint = {r["projeto_paint_id"]: (r["minutos"] or 0) for r in cur.fetchall()}
 
     cur.execute("""
         SELECT o.*, p.item_paint AS item_paint_exercicio, op.projeto_paint_id
         FROM os o
-        JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
-        JOIN projeto_paint p ON p.id=op.projeto_paint_id
+        LEFT JOIN os_paint op ON op.os_id=o.id AND op.ano=%s
+        LEFT JOIN projeto_paint p ON p.id=op.projeto_paint_id
         WHERE COALESCE(o.arquivada,FALSE)=FALSE
         ORDER BY o.codigo
     """, (ano,))
@@ -4838,13 +4852,16 @@ def admin_projetos():
         FROM horas h
         JOIN os_paint op ON op.id=h.os_paint_id AND op.ano=%s
         JOIN os o ON o.id=op.os_id
+        WHERE EXTRACT(YEAR FROM h.data)::INTEGER=%s
         GROUP BY o.codigo
-    """, (ano,))
+    """, (ano, ano))
     horas_por_os = {r["codigo"]: (r["minutos"] or 0) for r in cur.fetchall()}
 
     os_por_item = {}
     for osr in os_rows:
         pid = osr["projeto_paint_id"]
+        if pid is None:
+            continue
         texto = osr["codigo"] or ""
         if osr["unidade"]:
             texto += f" | {osr['unidade']}"
@@ -4869,6 +4886,8 @@ def admin_projetos():
             "percentual": percentual_fmt,
             "obs": r["obs"] or ""
         })
+
+    anos_disponiveis = anos_paint_opcoes(cur, ano)
 
     os_data = []
     for r in os_rows:
@@ -4909,7 +4928,13 @@ def admin_projetos():
 
     total_hh_display = hh_from_hours_integer(total_hh)
 
-    html = f"<h2>Gerenciar Projetos — PAINT {ano}</h2>" + """
+    html = f"<h2>Gerenciar Projetos — PAINT {ano}</h2>"
+    html += "<form method='get' style='max-width:280px;margin:10px 0 20px 0;'>"
+    html += "<label>Exercício do PAINT:</label><select name='ano' onchange='this.form.submit()'>"
+    for a in anos_disponiveis:
+        html += f"<option value='{a}' {'selected' if a==ano else ''}>{a}</option>"
+    html += "</select></form>"
+    html += """
     <style>
         body, html { margin:0; padding:0; width:100vw; }
         .container, #content { width:100% !important; max-width:100% !important; margin:0 !important; padding:10px 20px !important; }
